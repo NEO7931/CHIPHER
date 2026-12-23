@@ -27,10 +27,28 @@ android {
         versionCode = 1
         versionName = "1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // PATCH 6 — with groq.proxy.url set, the real key stays on your server, not in the APK.
+        val proxyUrl = localProps.getProperty("groq.proxy.url", "").trim()
+        val groqKey = localProps.getProperty("groq.api.key", "").trim()
+        // Properties keeps only the LAST duplicate key line, which silently picks the wrong key.
+        val keyLines = rootProject.file("local.properties").takeIf { it.exists() }
+            ?.readLines()?.count { Regex("^groq\\.api\\.key\\s*[=:]").containsMatchIn(it.trim()) } ?: 0
+        if (keyLines > 1) {
+            logger.warn("WARNING: local.properties has $keyLines groq.api.key lines; only the LAST one is used. Keep exactly one.")
+        }
+        buildConfigField("String", "GROQ_PINS", "\"${localProps.getProperty("groq.pin.sha256", "").trim()}\"")
+        buildConfigField("String", "GROQ_PROXY_URL", "\"$proxyUrl\"")
+        buildConfigField("String", "GROQ_PROXY_TOKEN", "\"${localProps.getProperty("groq.proxy.token", "").trim()}\"")
         buildConfigField(
             "String",
             "GROQ_API_KEY",
-            "\"${localProps.getProperty("groq.api.key", "")}\""
+            "\"${if (proxyUrl.isBlank()) groqKey else ""}\""
+        )
+        // Several keys, comma separated: groq.api.keys=gsk_a,gsk_b,gsk_c (rotated on quota errors)
+        buildConfigField(
+            "String",
+            "GROQ_API_KEYS",
+            "\"${if (proxyUrl.isBlank()) localProps.getProperty("groq.api.keys", "").replace("\\s".toRegex(), "") else ""}\""
         )
     }
 

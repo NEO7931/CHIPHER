@@ -29,16 +29,24 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.CHIPHERLOCK">
 
+        <!-- PATCH 6: Firebase collects nothing until the user opts in (see PrivacyChoices) -->
+        <meta-data android:name="firebase_analytics_collection_enabled" android:value="false" />
+        <meta-data android:name="firebase_crashlytics_collection_enabled" android:value="false" />
+
         <!-- ── Main activity ─────────────────────────────────────────── -->
+
         <activity
             android:name=".MainActivity"
-            android:exported="true"
-            android:windowSoftInputMode="adjustResize">
+            android:exported="true">
             <intent-filter>
-                <action android:name="android.intent.action.MAIN"/>
-                <category android:name="android.intent.category.LAUNCHER"/>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".LegalConsentActivity"
+            android:exported="false" />
 
         <!-- ── SMS Compose stub (required for default SMS app eligibility) ── -->
         <activity
@@ -95,6 +103,41 @@
             </intent-filter>
         </service>
 
+        <!-- PATCH 19 (Guard M5): reads message notifications to find links (needs Notification access) -->
+        <service
+            android:name=".guard.sensors.LinkNotificationListener"
+            android:exported="true"
+            android:label="CipherLock link check"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- PATCH 19 (Guard M5): "Share to CipherLock" link check -->
+        <activity
+            android:name=".guard.sensors.ShareLinkActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:label="Check link with CipherLock"
+            android:taskAffinity=""
+            android:theme="@style/Theme.CHIPHERLOCK.Translucent">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
+        <!-- PATCH 8: unlock step for autofill (started only through the autofill service) -->
+        <activity
+            android:name=".AutofillAuthActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@style/Theme.CHIPHERLOCK.Translucent" />
+
         <!-- CHIPHERLOCK Autofill Service -->
         <service
             android:name=".ChipherLockAutofillService"
@@ -108,6 +151,7 @@
                 android:name="android.autofill"
                 android:resource="@xml/autofill_service" />
         </service>
+
 
     </application>
 

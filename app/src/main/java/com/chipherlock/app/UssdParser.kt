@@ -7,6 +7,9 @@ package com.chipherlock.app
 // into structured data. Falls back to raw text display if parsing fails.
 //
 // USSD responses are NEVER stored — this parser is used only for display.
+//
+// PATCH 11 — amounts no longer keep a sentence's full stop ("Php45.50."), and a promo
+// name no longer runs onto the next line ("Go+99\nValid Until").
 // ---------------------------------------------------------------------------
 
 object UssdParser {
@@ -34,14 +37,14 @@ object UssdParser {
 
     private fun parseGlobe(raw: String): UssdResult {
         val balance     = extractPattern(raw, listOf(
-            Regex("""[Bb]alance[:\s]+Php?\s*([\d.]+)"""),
-            Regex("""Php?\s*([\d.]+)\s*remaining"""),
-            Regex("""load[:\s]+Php?\s*([\d.]+)""")
+            Regex("""[Bb]alance[:\s]+Php?\s*(\d+(?:\.\d+)?)"""),
+            Regex("""Php?\s*(\d+(?:\.\d+)?)\s*remaining"""),
+            Regex("""load[:\s]+Php?\s*(\d+(?:\.\d+)?)""")
         ))?.let { "₱$it" }
 
         val promo = extractPattern(raw, listOf(
-            Regex("""[Aa]ctive [Pp]romo[:\s]+([A-Za-z0-9+\s]+)"""),
-            Regex("""[Pp]romo[:\s]+([A-Za-z0-9+\s]+)"""),
+            Regex("""[Aa]ctive [Pp]romo[:\s]+([A-Za-z0-9+ ]+)"""),
+            Regex("""[Pp]romo[:\s]+([A-Za-z0-9+ ]+)"""),
             Regex("""(Go\+?\d+|GoUNLI\w+|DUO\w*)""")
         ))?.trim()
 
@@ -64,9 +67,9 @@ object UssdParser {
 
     private fun parseSmart(raw: String): UssdResult {
         val balance = extractPattern(raw, listOf(
-            Regex("""balance is Php?\s*([\d.]+)"""),
-            Regex("""Php?\s*([\d.]+)"""),
-            Regex("""load[:\s]+Php?\s*([\d.]+)""")
+            Regex("""balance is Php?\s*(\d+(?:\.\d+)?)"""),
+            Regex("""Php?\s*(\d+(?:\.\d+)?)"""),
+            Regex("""load[:\s]+Php?\s*(\d+(?:\.\d+)?)""")
         ))?.let { "₱$it" }
 
         val promo = extractPattern(raw, listOf(
@@ -93,13 +96,13 @@ object UssdParser {
 
     private fun parseDito(raw: String): UssdResult {
         val balance = extractPattern(raw, listOf(
-            Regex("""[Aa]ccount [Bb]alance[:\s]+Php?\s*([\d.]+)"""),
-            Regex("""Php?\s*([\d.]+)""")
+            Regex("""[Aa]ccount [Bb]alance[:\s]+Php?\s*(\d+(?:\.\d+)?)"""),
+            Regex("""Php?\s*(\d+(?:\.\d+)?)""")
         ))?.let { "₱$it" }
 
         val promo = extractPattern(raw, listOf(
             Regex("""(Level-Up \d+)"""),
-            Regex("""[Aa]ctive[:\s]+([A-Za-z0-9\s-]+)""")
+            Regex("""[Aa]ctive[:\s]+([A-Za-z0-9 -]+)""")
         ))?.trim()
 
         val expiry = extractPattern(raw, listOf(

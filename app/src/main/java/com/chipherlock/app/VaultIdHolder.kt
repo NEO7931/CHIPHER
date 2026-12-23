@@ -40,7 +40,7 @@ object VaultIdHolder {
         }
     }
 
-    /** Reset — for tests or for the kill-switch wipe in Layer 5. */
+    /** Reset — for tests or after the user erases the vault. */
     fun resetForWipe(ctx: Context) {
         meta(ctx).edit().clear().apply()
         cached = null

@@ -8,4 +8,6 @@
 <full-backup-content>
     <exclude domain="sharedpref" path="."/>
     <exclude domain="file" path="."/>
+    <!-- PATCH 14 - future-proof: a Guard database (if ever added) would live in this domain. -->
+    <exclude domain="database" path="."/>
 </full-backup-content>

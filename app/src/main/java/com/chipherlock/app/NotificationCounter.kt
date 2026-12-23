@@ -44,7 +44,7 @@ object NotificationCounter {
     fun recomputeFromSource(ctx: Context) {
         val scamsCount = try {
             val arr = JSONArray(
-                ctx.getSharedPreferences("scam_history_prefs", Context.MODE_PRIVATE)
+                SecurePrefs.open(ctx, "scam_history_prefs")
                     .getString("scam_history_json", "[]") ?: "[]"
             )
             var unread = 0
@@ -58,7 +58,7 @@ object NotificationCounter {
 
         val qzoneCount = try {
             JSONArray(
-                ctx.getSharedPreferences("quarantine_prefs", Context.MODE_PRIVATE)
+                SecurePrefs.open(ctx, "quarantine_prefs")
                     .getString("quarantine_json", "[]") ?: "[]"
             ).length()
         } catch (e: Exception) { 0 }

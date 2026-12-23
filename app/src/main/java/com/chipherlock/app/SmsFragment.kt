@@ -147,6 +147,9 @@ class SmsFragment : Fragment() {
                                 it.sender.trim().equals(expectedSender.trim(), ignoreCase = true)
                             }
                     if (found || attemptsLeft <= 0) {
+                        autoScanOnOpen()   // FLOWFIX2
+                        if (panelScams.visibility == View.VISIBLE) loadScams()
+                        if (panelQuarantine.visibility == View.VISIBLE) loadQZone()
                         loadInbox()
                     } else {
                         tryLoad(attemptsLeft - 1, 200)
@@ -195,13 +198,12 @@ class SmsFragment : Fragment() {
         } else {
             showTab("INBOX")
         }
-
-        autoScanOnOpen()
     }
 
     override fun onResume() {
         super.onResume()
         ContactsHelper.clearCache()
+        autoScanOnOpen()   // FLOWFIX2
         NotificationCounter.recomputeFromSource(requireContext())
         updateDrawerHeader()
         SafeExportManager.showPreservationNoticeIfNeeded(
@@ -707,7 +709,7 @@ class SmsFragment : Fragment() {
 
         val arr = try {
             org.json.JSONArray(
-                ctx.getSharedPreferences("scam_history_prefs", Context.MODE_PRIVATE)
+                SecurePrefs.open(ctx, "scam_history_prefs")
                     .getString("scam_history_json", "[]") ?: "[]"
             )
         } catch (e: Exception) {
@@ -724,6 +726,12 @@ class SmsFragment : Fragment() {
             val entry = ScamHistoryEntry.fromJson(obj)
             // Skip messages from known contacts — they belong in Inbox
             if (ContactsHelper.isContact(ctx, entry.sender)) continue
+            // HOTFIX: hide anything the user deleted (Q-Zone, Inbox, conversation).
+            // Same sender|first-60-chars key the soft-delete ledger uses.
+            if (isSoftDeleted(ctx, -1L, entry.sender, entry.messagePreview)) continue
+            // FLOWFIX: released messages are safe (also hides old "[Reviewed]" records).
+            if (entry.messagePreview.startsWith("[Reviewed] ")) continue
+            if (isMarkedSafe(ctx, entry.sender, entry.messagePreview)) continue
             scams.add(entry)
         }
 
@@ -817,7 +825,7 @@ class SmsFragment : Fragment() {
         val aiCandidates = candidates.take(15)
 
         // No AI candidates or no key — fall back to keyword-only quarantine
-        if (aiCandidates.isEmpty() || !GroqScamAnalyzer.isConfigured()) {
+        if (aiCandidates.isEmpty() || !GroqScamAnalyzer.isConfigured(ctx)) {
             applyBulkQuarantine(ctx, candidates)
             return
         }
@@ -835,7 +843,7 @@ class SmsFragment : Fragment() {
                     async {
                         val key = msg.smsId.toString() + "|" + msg.body.take(60)
                         val isContact = ContactsHelper.isContact(ctx, msg.sender)
-                        key to GroqScamAnalyzer.analyze(msg.body, isContact = isContact)
+                        key to GroqScamAnalyzer.analyze(ctx, msg.body, isContact = isContact)
                     }
                 }.awaitAll().toMap()
             }
@@ -846,7 +854,8 @@ class SmsFragment : Fragment() {
                 val ai = aiByKey[key]
                 // Pass through fusion even when ai.success is false so the
                 // "AI unavailable" factor shows up in History's breakdown.
-                msg to if (ai != null) fuseBreakdowns(kwBd, ai, msg.sender) else kwBd
+                val fusedBd = if (ai != null) fuseBreakdowns(kwBd, ai, msg.sender) else kwBd
+                msg to LocalMlScorer.apply(ctx, msg.body, msg.sender, fusedBd, aiAvailable = ai?.success == true)
             }
             applyBulkQuarantine(ctx, fused)
         }
@@ -860,7 +869,9 @@ class SmsFragment : Fragment() {
     ) {
         var added = 0
         for ((msg, bd) in results) {
-            if (bd.level == "HIGH") {
+            if (bd.level == "HIGH" || bd.level == "MEDIUM") {
+                // FLOWFIX: everything quarantined must also appear in Scams.
+                upsertAlertHistory(ctx, msg.toHistoryEntry(bd, "Auto-Quarantine"))
                 // Never blacklist a verified-service sender ID. The scam
                 // is a spoof; the real brand uses that same ID legitimately.
                 saveToQuarantine(
@@ -878,11 +889,11 @@ class SmsFragment : Fragment() {
                 .sendBroadcast(Intent("com.chipherlock.QUARANTINE_UPDATED"))
             Toast.makeText(
                 ctx,
-                "$added HIGH risk message(s) moved to Q-Zone",
+                "$added scam message(s) moved to Q-Zone",
                 Toast.LENGTH_LONG
             ).show()
         } else {
-            Toast.makeText(ctx, "No HIGH risk messages found", Toast.LENGTH_SHORT).show()
+            Toast.makeText(ctx, "No scam messages found", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -915,7 +926,8 @@ class SmsFragment : Fragment() {
         )
 
         val visible: List<Classified> = threads.mapNotNull { msg ->
-            if (msg.sender.trim().lowercase() in blacklistedSenders) return@mapNotNull null
+            val safe = isMarkedSafe(ctx, msg.sender, msg.body)
+            if (!safe && msg.sender.trim().lowercase() in blacklistedSenders) return@mapNotNull null
             val key = msg.sender.trim() + "|" + msg.body.take(60)
             if (msg.smsId in quarantinedIds || key in quarantinedKeys) return@mapNotNull null
 
@@ -929,6 +941,7 @@ class SmsFragment : Fragment() {
             // "account" alone — landing it incorrectly in the Unknown tab.
             val result = when {
                 msg.type == 2 -> AnalysisResult(0, "LOW", "Suspicious")
+                safe -> AnalysisResult(0, "LOW", "Safe")   // FLOWFIX
                 else -> {
                     val indexedLevel = getMessageRisk(ctx, msg.smsId)
                     if (indexedLevel != null) {
@@ -1233,6 +1246,15 @@ class SmsFragment : Fragment() {
             })
         }
 
+        // FLOWFIX: label messages the user released from the Q-Zone.
+        if (msg.type != 2 && isMarkedSafe(ctx, msg.sender, msg.body)) {
+            col.addView(TextView(ctx).apply {
+                text = "SAFE"
+                textSize = 11f
+                setTextColor(CipherPalette.success)
+            })
+        }
+
         row.addView(col)
         wrapper.addView(row)
 
@@ -1314,7 +1336,7 @@ class SmsFragment : Fragment() {
                 } catch (e: Exception) {
                     e.printStackTrace()
                 }
-                c.getSharedPreferences("scam_history_prefs", Context.MODE_PRIVATE)
+                SecurePrefs.open(c, "scam_history_prefs")
                     .edit().remove("scam_history_json").apply()
                 Toast.makeText(c, "$deletedCount message(s) deleted", Toast.LENGTH_SHORT).show()
                 loadBlacklistLogs()
@@ -1435,7 +1457,7 @@ class SmsFragment : Fragment() {
         list.add(0, entry)
         if (list.size > 100) list.removeAt(list.size - 1)
         val arr = JSONArray().also { a -> list.forEach { a.put(it.toJson()) } }
-        ctx.getSharedPreferences("scam_history_prefs", Context.MODE_PRIVATE)
+        SecurePrefs.open(ctx, "scam_history_prefs")
             .edit().putString("scam_history_json", arr.toString()).apply()
     }
 
@@ -1846,6 +1868,10 @@ class SmsFragment : Fragment() {
             if (checked) bulkQuarantineHighRisk()
         }
         btnScanSms.setOnClickListener { scanSms() }
+        // PATCH 6 — open the privacy switches
+        requireView().findViewById<View>(R.id.tvPrivacyChoices)?.setOnClickListener {
+            PrivacyChoices.show(requireActivity() as androidx.fragment.app.FragmentActivity)
+        }
     }
 
     private fun updateQuarantineToggleUI() {
@@ -1924,9 +1950,9 @@ class SmsFragment : Fragment() {
             persistResults(ctx, keywordResults)
         }
 
-        if (!GroqScamAnalyzer.isConfigured()) {
+        if (!GroqScamAnalyzer.isConfigured(ctx)) {
             showAiStatus(
-                "AI disabled — paste your API key in GroqScamAnalyzer.kt",
+                "AI scan is off — turn it on under Privacy choices",
                 busy = false
             )
             keywordResults.forEach { (msg, bd) -> setMessageRisk(ctx, msg.smsId, bd.level) }
@@ -1950,7 +1976,7 @@ class SmsFragment : Fragment() {
                     async {
                         val key = msg.smsId.toString() + "|" + msg.body.take(60)
                         val isContact = ContactsHelper.isContact(ctx, msg.sender)
-                        key to GroqScamAnalyzer.analyze(msg.body, isContact = isContact)
+                        key to GroqScamAnalyzer.analyze(ctx, msg.body, isContact = isContact)
                     }
                 }.awaitAll().toMap()
             }
@@ -1963,7 +1989,8 @@ class SmsFragment : Fragment() {
                 keywordResults.map { (msg, kwBd) ->
                     val key = msg.smsId.toString() + "|" + msg.body.take(60)
                     val ai = aiByKey[key]
-                    msg to if (ai != null) fuseBreakdowns(kwBd, ai, msg.sender) else kwBd
+                    val fusedBd = if (ai != null) fuseBreakdowns(kwBd, ai, msg.sender) else kwBd
+                    msg to LocalMlScorer.apply(ctx, msg.body, msg.sender, fusedBd, aiAvailable = ai?.success == true)
                 }
 
             val verifiedCount = aiByKey.values.count { it.success }
@@ -2012,8 +2039,10 @@ class SmsFragment : Fragment() {
                     failedCount > 0 && verifiedCount > 0 ->
                         "AI verified $verifiedCount  •  $failedCount failed (used keyword score)"
 
-                    failedCount > 0 ->
-                        "AI unavailable — using keyword score only"
+                    failedCount > 0 -> {
+                        val why = aiByKey.values.firstOrNull { !it.success }?.reason?.take(90)
+                        "AI unavailable — using keyword score only" + (if (why.isNullOrBlank()) "" else " ($why)")
+                    }
 
                     else ->
                         "AI verified $verifiedCount message(s)"
@@ -2363,9 +2392,15 @@ class SmsFragment : Fragment() {
             var deletedCount = 0
             if (isDefaultSmsApp(c)) {
                 list.forEach { if (deleteFromPhone(c, it.smsId)) deletedCount++ }
-                list.forEach { addSoftDeleted(c, it.smsId, it.sender, it.messageBody) }
+            }
+            // HOTFIX: same as the single Delete button, whether or not we are the
+            // default SMS app: mark as deleted and drop the history record.
+            list.forEach {
+                addSoftDeleted(c, it.smsId, it.sender, it.messageBody)
+                removeFromHistory(c, it.sender, it.messageBody)
             }
             clearQuarantine(c)
+            NotificationCounter.recomputeFromSource(c)
             val msg = when {
                 deletedCount > 0 -> "$deletedCount message(s) permanently deleted from phone"
                 !isDefaultSmsApp(c) -> "Quarantine cleared — set CHIPHERLOCK as default SMS app to delete from phone"
@@ -2455,10 +2490,14 @@ class SmsFragment : Fragment() {
                         val deletedFromPhone =
                             if (isDefaultSmsApp(c)) deleteFromPhone(c, entry.smsId) else false
                         addSoftDeleted(c, entry.smsId, entry.sender, entry.messageBody)
+                        // HOTFIX: the Scams tab, threat counts and badges are built from
+                        // the scam history, so the record must go too.
+                        removeFromHistory(c, entry.sender, entry.messageBody)
                         val list = loadQuarantine(c).toMutableList()
                         val key = entry.sender.trim() + "|" + entry.messageBody.take(60)
                         list.removeAll { it.sender.trim() + "|" + it.messageBody.take(60) == key }
                         saveQuarantineList(c, list)
+                        NotificationCounter.recomputeFromSource(c)
                         val msg = when {
                             deletedFromPhone -> "Deleted from phone and quarantine"
                             !isDefaultSmsApp(c) -> "Removed from quarantine only — set CHIPHERLOCK as default SMS app to delete from phone"
@@ -2561,6 +2600,7 @@ class SmsFragment : Fragment() {
                                 "You can also add \"${entry.sender}\" to your Allow List so future messages skip analysis."
                     )
                     .setPositiveButton("Release + Allow List") { _, _ ->
+                        removeAutoBlock(c, entry.sender)
                         saveToAllowList(c, entry.sender)
                         releaseQZoneEntry(c, entry)
                     }
@@ -2579,16 +2619,12 @@ class SmsFragment : Fragment() {
         val list = loadQuarantine(ctx).toMutableList()
         list.removeAll { it.sender.trim() + "|" + it.messageBody.take(60) == key }
         saveQuarantineList(ctx, list)
-        saveAlertToHistory(ctx, ScamHistoryEntry(
-            sender         = entry.sender,
-            messagePreview = "[Reviewed] " + entry.messageBody.take(120),
-            riskScore      = entry.riskScore,
-            riskLevel      = entry.riskLevel,
-            category       = entry.category,
-            factors        = entry.factors,
-            timestamp      = System.currentTimeMillis(),
-            source         = "Q-Zone Release"
-        ))
+        // FLOWFIX: released = safe. Leaves Scams and is not flagged again.
+        markSafe(ctx, entry.sender, entry.messageBody)
+        removeFromHistory(ctx, entry.sender, entry.messageBody)
+        setMessageRisk(ctx, entry.smsId, "LOW")
+        removeAutoBlock(ctx, entry.sender)
+        NotificationCounter.recomputeFromSource(ctx)
         Toast.makeText(ctx, "Released to Inbox", Toast.LENGTH_SHORT).show()
         NotificationCounter.markRead(ctx, SmsCategory.QZONE)
         loadQZone()
@@ -2634,7 +2670,7 @@ class SmsFragment : Fragment() {
 
         btnClearHistory.setOnClickListener {
             val c = context ?: return@setOnClickListener
-            c.getSharedPreferences("scam_history_prefs", Context.MODE_PRIVATE)
+            SecurePrefs.open(c, "scam_history_prefs")
                 .edit().remove("scam_history_json").apply()
             clearLowCache(c)
             clearRiskIndex(c)
@@ -2674,6 +2710,17 @@ class SmsFragment : Fragment() {
                 // but are never retroactively added to the threat history.
                 if (breakdown.total >= 30 && msg.smsId > getOrSetBaseline(ctx)) {
                     saveAlertToHistory(ctx, msg.toHistoryEntry(breakdown, "Auto-Scan"))
+                    // FLOWFIX2: with the scanner toggle on, also send it to Q-Zone.
+                    if (isAutoQuarantineEnabled(ctx) &&
+                        (breakdown.level == "HIGH" || breakdown.level == "MEDIUM") &&
+                        !ContactsHelper.isContact(ctx, msg.sender)
+                    ) {
+                        saveToQuarantine(
+                            ctx,
+                            msg.toQuarantineEntry(breakdown),
+                            autoBlacklist = !VerifiedSenders.isVerified(msg.sender)
+                        )
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -2785,14 +2832,26 @@ class SmsFragment : Fragment() {
             }
         }
 
-        phKeywords.forEach { (k, v) -> if (lower.contains(k)) recordHit(k, v) }
-        genericKeywords.forEach { (k, v) -> if (lower.contains(k)) recordHit(k, v) }
+        phKeywords.forEach { (k, v) -> if (ScoreGuards.containsKeyword(lower, k)) recordHit(k, v) }
+        genericKeywords.forEach { (k, v) -> if (ScoreGuards.containsKeyword(lower, k)) recordHit(k, v) }
 
         // Structural signals
         if (Regex("https?://").containsMatchIn(lower)) {
             score += 15
             factors.add(ScoreFactor("Suspicious URL detected", 15))
             if (category == initialCategory) category = "Phishing Link"
+        }
+        // PATCH 7 — text that tries to instruct the AI is itself a scam signal
+        ScoreGuards.injectionFactor(lower)?.let { f ->
+            score += f.points
+            factors.add(f)
+            if (category == initialCategory) category = "Suspicious"
+        }
+        // Scam-shaped wording that needs no keyword or link (shared with SmsReceiver)
+        ScoreGuards.patternHits(lower, sender).forEach { h ->
+            score += h.points
+            factors.add(ScoreFactor(h.label, h.points))
+            if (category == initialCategory) category = h.category
         }
         // Bracket-obfuscated URLs: domain[.]com or domain[dot]com
         if (lower.contains("[.]") || lower.contains("[dot]")) {
@@ -2901,12 +2960,20 @@ class SmsFragment : Fragment() {
                 val cd = c.getColumnIndex("date")
                 var n = 0
                 while (c.moveToNext() && n < limit) {
+                    val sender = c.getString(ci) ?: "Unknown"
+                    val body = c.getString(cb) ?: ""
+                    val smsId = if (cId >= 0) c.getLong(cId) else -1L
+                    // HOTFIX: a message the user deleted may still exist in the phone's
+                    // SMS store (not default SMS app). Never feed it back into scans,
+                    // otherwise Auto-Scan re-adds it to the scam history.
+                    if (isSoftDeleted(ctx, smsId, sender, body)) continue
+                    if (isMarkedSafe(ctx, sender, body)) continue   // FLOWFIX
                     list.add(
                         SmsEntry(
-                            sender = c.getString(ci) ?: "Unknown",
-                            body = c.getString(cb) ?: "",
+                            sender = sender,
+                            body = body,
                             date = c.getLong(cd),
-                            smsId = if (cId >= 0) c.getLong(cId) else -1L,
+                            smsId = smsId,
                             type = 1
                         )
                     )
@@ -3152,7 +3219,7 @@ class SmsFragment : Fragment() {
         }
 
         fun loadQuarantine(ctx: Context): MutableList<QuarantineEntry> {
-            val json = ctx.getSharedPreferences(QUARANTINE_PREFS, Context.MODE_PRIVATE)
+            val json = SecurePrefs.open(ctx, QUARANTINE_PREFS)
                 .getString(QUARANTINE_KEY, null) ?: return mutableListOf()
             return try {
                 val arr = JSONArray(json)
@@ -3164,12 +3231,12 @@ class SmsFragment : Fragment() {
 
         fun saveQuarantineList(ctx: Context, list: List<QuarantineEntry>) {
             val arr = JSONArray().also { a -> list.forEach { a.put(it.toJson()) } }
-            ctx.getSharedPreferences(QUARANTINE_PREFS, Context.MODE_PRIVATE)
+            SecurePrefs.open(ctx, QUARANTINE_PREFS)
                 .edit().putString(QUARANTINE_KEY, arr.toString()).apply()
         }
 
         fun clearQuarantine(ctx: Context) {
-            ctx.getSharedPreferences(QUARANTINE_PREFS, Context.MODE_PRIVATE)
+            SecurePrefs.open(ctx, QUARANTINE_PREFS)
                 .edit().remove(QUARANTINE_KEY).apply()
         }
 
@@ -3180,7 +3247,7 @@ class SmsFragment : Fragment() {
             list.add(0, entry)
             if (list.size > 100) list.removeAt(list.size - 1)
             val arr = JSONArray().also { a -> list.forEach { a.put(it.toJson()) } }
-            ctx.getSharedPreferences("scam_history_prefs", Context.MODE_PRIVATE)
+            SecurePrefs.open(ctx, "scam_history_prefs")
                 .edit().putString("scam_history_json", arr.toString()).apply()
         }
 
@@ -3194,12 +3261,54 @@ class SmsFragment : Fragment() {
             list.add(0, entry)
             if (list.size > 100) list.removeAt(list.size - 1)
             val arr = JSONArray().also { a -> list.forEach { a.put(it.toJson()) } }
-            ctx.getSharedPreferences("scam_history_prefs", Context.MODE_PRIVATE)
+            SecurePrefs.open(ctx, "scam_history_prefs")
                 .edit().putString("scam_history_json", arr.toString()).apply()
         }
 
+        // HOTFIX: removes every history record for this message (same
+        // sender|first-60-chars key used everywhere else).
+        fun removeFromHistory(ctx: Context, sender: String, body: String) {
+            val key = sender.trim() + "|" + body.take(60)
+            val list = loadHistory(ctx)
+            val changed = list.removeAll { it.sender.trim() + "|" + it.messagePreview.take(60) == key }
+            if (!changed) return
+            val arr = JSONArray().also { a -> list.forEach { a.put(it.toJson()) } }
+            SecurePrefs.open(ctx, "scam_history_prefs")
+                .edit().putString("scam_history_json", arr.toString()).apply()
+        }
+
+        // FLOWFIX: messages the user released from the Q-Zone.
+        fun markSafe(ctx: Context, sender: String, body: String) {
+            val prefs = SecurePrefs.open(ctx, "released_safe_prefs")
+            val keys = prefs.getStringSet("safe_keys", emptySet())?.toMutableSet()
+                ?: mutableSetOf()
+            keys.add(sender.trim() + "|" + body.take(60))
+            prefs.edit().putStringSet("safe_keys", keys).apply()
+        }
+
+        fun isMarkedSafe(ctx: Context, sender: String, body: String): Boolean =
+            SecurePrefs.open(ctx, "released_safe_prefs")
+                .getStringSet("safe_keys", emptySet())
+                ?.contains(sender.trim() + "|" + body.take(60)) == true
+
+        // Removes only the automatic block; manual blocks are kept.
+        fun removeAutoBlock(ctx: Context, sender: String) {
+            loadBlacklist(ctx)   // runs the legacy-data migration if needed
+            val prefs = SecurePrefs.open(ctx, BLACKLIST_PREFS)
+            val old = try { JSONArray(prefs.getString(BLACKLIST_KEY, "[]") ?: "[]") }
+            catch (e: Exception) { return }
+            val kept = JSONArray()
+            for (i in 0 until old.length()) {
+                val o = old.optJSONObject(i) ?: continue
+                val auto = o.optString("reason") == "Auto-Scam" &&
+                        o.optString("sender").trim().equals(sender.trim(), ignoreCase = true)
+                if (!auto) kept.put(o)
+            }
+            prefs.edit().putString(BLACKLIST_KEY, kept.toString()).apply()
+        }
+
         fun loadHistory(ctx: Context): MutableList<ScamHistoryEntry> {
-            val json = ctx.getSharedPreferences("scam_history_prefs", Context.MODE_PRIVATE)
+            val json = SecurePrefs.open(ctx, "scam_history_prefs")
                 .getString("scam_history_json", null) ?: return mutableListOf()
             return try {
                 val arr = JSONArray(json)
@@ -3221,14 +3330,14 @@ class SmsFragment : Fragment() {
             if (list.any { it.sender.trim().lowercase() == entry.sender.trim().lowercase() }) return
             list.add(0, entry)
             val arr = JSONArray().also { a -> list.forEach { a.put(it.toJson()) } }
-            ctx.getSharedPreferences(BLACKLIST_PREFS, Context.MODE_PRIVATE)
+            SecurePrefs.open(ctx, BLACKLIST_PREFS)
                 .edit().putString(BLACKLIST_KEY, arr.toString()).apply()
         }
 
         fun loadBlacklist(ctx: Context): MutableList<BlacklistEntry> {
-            val newPrefs = ctx.getSharedPreferences(BLACKLIST_PREFS, Context.MODE_PRIVATE)
+            val newPrefs = SecurePrefs.open(ctx, BLACKLIST_PREFS)
             if (!newPrefs.contains(BLACKLIST_KEY)) {
-                val legacyJson = ctx.getSharedPreferences(BLACKLIST_LEGACY_PREFS, Context.MODE_PRIVATE)
+                val legacyJson = SecurePrefs.open(ctx, BLACKLIST_LEGACY_PREFS)
                     .getString(BLACKLIST_LEGACY_KEY, null)
                 if (!legacyJson.isNullOrEmpty()) {
                     newPrefs.edit().putString(BLACKLIST_KEY, legacyJson).apply()
@@ -3252,12 +3361,12 @@ class SmsFragment : Fragment() {
             val list = loadBlacklist(ctx)
             list.removeAll { it.sender.trim().lowercase() == sender.trim().lowercase() }
             val arr = JSONArray().also { a -> list.forEach { a.put(it.toJson()) } }
-            ctx.getSharedPreferences(BLACKLIST_PREFS, Context.MODE_PRIVATE)
+            SecurePrefs.open(ctx, BLACKLIST_PREFS)
                 .edit().putString(BLACKLIST_KEY, arr.toString()).apply()
         }
 
         fun saveToAllowList(ctx: Context, sender: String) {
-            val prefs    = ctx.getSharedPreferences(BLACKLIST_PREFS, Context.MODE_PRIVATE)
+            val prefs    = SecurePrefs.open(ctx, BLACKLIST_PREFS)
             val existing = try { JSONArray(prefs.getString(BLACKLIST_KEY, "[]") ?: "[]") }
             catch (e: Exception) { JSONArray() }
             val alreadyListed = (0 until existing.length()).any {
@@ -3287,7 +3396,7 @@ class SmsFragment : Fragment() {
         private const val LOW_CACHE_KEY   = "low_cache_json"
 
         fun loadLowCache(ctx: Context): MutableSet<String> {
-            val json = ctx.getSharedPreferences(LOW_CACHE_PREFS, Context.MODE_PRIVATE)
+            val json = SecurePrefs.open(ctx, LOW_CACHE_PREFS)
                 .getString(LOW_CACHE_KEY, null) ?: return mutableSetOf()
             return try {
                 val arr = JSONArray(json)
@@ -3297,12 +3406,12 @@ class SmsFragment : Fragment() {
 
         fun saveLowCache(ctx: Context, keys: Set<String>) {
             val arr = JSONArray().also { a -> keys.forEach { a.put(it) } }
-            ctx.getSharedPreferences(LOW_CACHE_PREFS, Context.MODE_PRIVATE)
+            SecurePrefs.open(ctx, LOW_CACHE_PREFS)
                 .edit().putString(LOW_CACHE_KEY, arr.toString()).apply()
         }
 
         fun clearLowCache(ctx: Context) {
-            ctx.getSharedPreferences(LOW_CACHE_PREFS, Context.MODE_PRIVATE)
+            SecurePrefs.open(ctx, LOW_CACHE_PREFS)
                 .edit().remove(LOW_CACHE_KEY).apply()
         }
 
@@ -3373,72 +3482,11 @@ class SmsFragment : Fragment() {
             ai: GroqScamAnalyzer.ScamResult,
             sender: String? = null
         ): ScoreBreakdown {
-            val keywordNormalized = keyword.total.coerceIn(0, 100)
-            val isVerified = sender != null && VerifiedSenders.isVerified(sender)
-            val keywordWeight = if (isVerified) 0.2 else 0.4
-            val aiWeight = if (isVerified) 0.8 else 0.6
-
-            val combinedTotal: Int = if (ai.success) {
-                (keywordNormalized * keywordWeight + ai.aiScore * aiWeight)
-                    .toInt().coerceIn(0, 100)
-            } else {
-                // AI failed → keyword score IS the total, but if sender is
-                // verified we still soften it (×0.5) because we know keyword
-                // tends to false-positive on these senders and we have no
-                // counter-evidence from AI to fix it.
-                if (isVerified) (keywordNormalized * 0.5).toInt() else keywordNormalized
-            }
-
-            // Combined risk bands (looser than keyword-only bands because
-            // AI adds confidence: 40/70 vs the legacy 30/60).
-            val combinedLevel = when {
-                combinedTotal >= 70 -> "HIGH"
-                combinedTotal >= 40 -> "MEDIUM"
-                else -> "LOW"
-            }
-
-            val fusedFactors = keyword.factors.toMutableList()
-            if (ai.success) {
-                val aiContribution = (ai.aiScore * aiWeight).toInt()
-                fusedFactors.add(
-                    ScoreFactor(
-                        label = if (isVerified)
-                            "AI verdict: ${ai.risk} — ${ai.reason} (verified sender: AI weighted 80%)"
-                        else
-                            "AI verdict: ${ai.risk} — ${ai.reason}",
-                        points = aiContribution
-                    )
-                )
-            } else {
-                fusedFactors.add(
-                    ScoreFactor(
-                        label = "AI unavailable — keyword score only (${ai.reason})",
-                        points = 0
-                    )
-                )
-            }
-
-            // V7: AI category always wins when AI succeeds.
-            // The keyword scanner uses pattern matching and gets things like
-            // "Financial Fraud" for any message mentioning "account" or "bdo" —
-            // even social engineering scams with no financial keywords at all.
-            // Groq reads the message contextually and picks the correct attack type.
-            val category = when {
-                ai.success && ai.category.isNotBlank() && ai.category != "New Message" ->
-                    ai.category
-                ai.success && ai.risk == "HIGH" ->
-                    "AI-Flagged Scam"
-                keyword.category != "Suspicious" && keyword.category != "New Message" ->
-                    keyword.category
-                else ->
-                    "Suspicious"
-            }
-
-            return ScoreBreakdown(
-                factors = fusedFactors,
-                total = combinedTotal,
-                level = combinedLevel,
-                category = category
+            // PATCH 12 — the logic now lives in ScoreFusion (plain Kotlin, unit-tested).
+            return ScoreFusion.fuse(
+                keyword,
+                ScoreFusion.AiVerdict(ai.success, ai.aiScore, ai.risk, ai.reason, ai.category),
+                sender
             )
         }
         // ────────────────────────────────────────────────────────────────
@@ -3456,7 +3504,7 @@ class SmsFragment : Fragment() {
         private const val SOFT_DELETE_KEYS_KEY = "soft_delete_keys"
 
         fun addSoftDeleted(ctx: Context, smsId: Long, sender: String, body: String) {
-            val prefs = ctx.getSharedPreferences(SOFT_DELETE_PREFS, Context.MODE_PRIVATE)
+            val prefs = SecurePrefs.open(ctx, SOFT_DELETE_PREFS)
             // getStringSet returns a non-mutable view — copy before editing.
             val ids  = prefs.getStringSet(SOFT_DELETE_IDS_KEY, emptySet())?.toMutableSet()
                 ?: mutableSetOf()
@@ -3471,7 +3519,7 @@ class SmsFragment : Fragment() {
         }
 
         fun isSoftDeleted(ctx: Context, smsId: Long, sender: String, body: String): Boolean {
-            val prefs = ctx.getSharedPreferences(SOFT_DELETE_PREFS, Context.MODE_PRIVATE)
+            val prefs = SecurePrefs.open(ctx, SOFT_DELETE_PREFS)
             val ids   = prefs.getStringSet(SOFT_DELETE_IDS_KEY,  emptySet()) ?: emptySet()
             val keys  = prefs.getStringSet(SOFT_DELETE_KEYS_KEY, emptySet()) ?: emptySet()
             if (smsId != -1L && smsId.toString() in ids) return true
@@ -3479,7 +3527,7 @@ class SmsFragment : Fragment() {
         }
 
         fun clearSoftDeleted(ctx: Context) {
-            ctx.getSharedPreferences(SOFT_DELETE_PREFS, Context.MODE_PRIVATE)
+            SecurePrefs.open(ctx, SOFT_DELETE_PREFS)
                 .edit()
                 .remove(SOFT_DELETE_IDS_KEY)
                 .remove(SOFT_DELETE_KEYS_KEY)

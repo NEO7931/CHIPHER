@@ -28,6 +28,9 @@ object VaultKeyManager {
     private const val ARGON2_BASE_KB = 64 * 1024
     private const val ARGON2_TIME    = 3
     private const val ARGON2_LANES   = 1
+    // PATCH 3 — accepted range for KDF settings read from vault_wraps.json.
+    private const val KDF_MIN_MEM_KB = 8 * 1024
+    private const val KDF_MAX_MEM_KB = 128 * 1024
     private const val KEY_BYTES      = 32
     private const val SALT_BYTES     = 32
     private const val GCM_IV_BYTES   = 12
@@ -132,6 +135,12 @@ object VaultKeyManager {
             val time     = wraps.optInt("argon2_t", ARGON2_TIME)
             val lanes    = wraps.optInt("argon2_p", ARGON2_LANES)
 
+            // PATCH 3 — a damaged or edited file must not make Argon2 allocate huge memory.
+            if (memKb !in KDF_MIN_MEM_KB..KDF_MAX_MEM_KB || time !in 1..10 || lanes !in 1..4) {
+                Arrays.fill(password, '\u0000')
+                return false
+            }
+
             val pmk      = deriveArgon2id(password, salt, memKb, time, lanes)
             val dekBytes = unwrapKey(wpCt, wpIv, pmk)
             zeroKey(pmk)
@@ -158,7 +167,7 @@ object VaultKeyManager {
         val plaintext  = entriesJson.toByteArray(Charsets.UTF_8)
         val ciphertext = cipher.doFinal(plaintext)
         Arrays.fill(plaintext, 0)
-        File(ctx.filesDir, DATA_FILE).writeBytes(iv + ciphertext)
+        AtomicFiles.writeBytes(File(ctx.filesDir, DATA_FILE), iv + ciphertext)
     }
 
     @Throws(IllegalStateException::class, javax.crypto.AEADBadTagException::class)
@@ -190,7 +199,7 @@ object VaultKeyManager {
         val plaintext  = historyJson.toByteArray(Charsets.UTF_8)
         val ciphertext = cipher.doFinal(plaintext)
         Arrays.fill(plaintext, 0)
-        File(ctx.filesDir, LOAD_HISTORY_FILE).writeBytes(iv + ciphertext)
+        AtomicFiles.writeBytes(File(ctx.filesDir, LOAD_HISTORY_FILE), iv + ciphertext)
     }
 
     @Throws(IllegalStateException::class, javax.crypto.AEADBadTagException::class)
@@ -230,7 +239,7 @@ object VaultKeyManager {
         wraps.put("argon2_m",   ARGON2_BASE_KB)
         wraps.put("argon2_t",   ARGON2_TIME)
         wraps.put("argon2_p",   ARGON2_LANES)
-        File(ctx.filesDir, WRAPS_FILE).writeText(wraps.toString())
+        AtomicFiles.writeText(File(ctx.filesDir, WRAPS_FILE), wraps.toString())
     }
 
     // ── Wipe — user-initiated only ───────────────────────────────────────────
@@ -240,6 +249,7 @@ object VaultKeyManager {
         listOf(DATA_FILE, WRAPS_FILE, LOAD_HISTORY_FILE).forEach { name ->
             File(ctx.filesDir, name).takeIf { it.exists() }?.let { secureDelete(it) }
         }
+        AtomicFiles.deleteTemps(ctx.filesDir, listOf(DATA_FILE, WRAPS_FILE, LOAD_HISTORY_FILE))
         try {
             val ks = KeyStore.getInstance(KEYSTORE_TYPE).apply { load(null) }
             if (ks.containsAlias(KEK_BIO_ALIAS)) ks.deleteEntry(KEK_BIO_ALIAS)
@@ -363,7 +373,7 @@ object VaultKeyManager {
         wbCt: ByteArray?, wbIv: ByteArray?,   // nullable: null = bio unavailable
         memKb: Int, time: Int, lanes: Int
     ) {
-        File(ctx.filesDir, WRAPS_FILE).writeText(
+        AtomicFiles.writeText(File(ctx.filesDir, WRAPS_FILE),
             JSONObject().apply {
                 put("salt",          Base64.encodeToString(salt, Base64.NO_WRAP))
                 put("wrap_pw",       Base64.encodeToString(wpCt, Base64.NO_WRAP))

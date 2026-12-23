@@ -40,16 +40,9 @@ class HelpDeskFragment : Fragment() {
     // ── Coroutines ────────────────────────────────────────────────────────────
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
-    private val groqClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .build()
-    }
-
     private companion object {
         const val GROQ_URL    = "https://api.groq.com/openai/v1/chat/completions"
-        const val MODEL       = "llama-3.3-70b-versatile"
+        const val MODEL       = "openai/gpt-oss-120b"
         const val MAX_TOKENS  = 400
         const val PREFS_NAME  = "helpdesk_prefs"
         const val KEY_LESSONS = "helpdesk_lessons_read"
@@ -101,8 +94,7 @@ class HelpDeskFragment : Fragment() {
         val ctx = requireContext()
         migrateLegacyPrefs(ctx)
         loadReadSet(ctx)
-        groqAvailable = BuildConfig.GROQ_API_KEY.isNotBlank() &&
-                !BuildConfig.GROQ_API_KEY.startsWith("PASTE_")
+        groqAvailable = GroqConfig.isConfigured() && PrivacyChoices.aiAllowed(ctx)   // PATCH 6
         isOnlineMode = groqAvailable
 
         val density = ctx.resources.displayMetrics.density
@@ -355,7 +347,7 @@ class HelpDeskFragment : Fragment() {
 
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                callGroq(BuildConfig.GROQ_API_KEY, groqHistory)
+                callGroq(groqHistory)
             }
 
             // Replace typing indicator with real response
@@ -551,14 +543,14 @@ class HelpDeskFragment : Fragment() {
         data class Failure(val reason: String) : GroqResult()
     }
 
-    private fun callGroq(apiKey: String, history: List<JSONObject>): GroqResult {
+    private fun callGroq(history: List<JSONObject>): GroqResult {
         return try {
             val messages = JSONArray().apply {
                 put(JSONObject().apply {
                     put("role",    "system")
                     put("content", buildSystemPrompt())
                 })
-                history.forEach { put(it) }
+                history.forEach { put(redactUserTurn(it)) }   // PATCH 6
             }
 
             val body = JSONObject().apply {
@@ -568,14 +560,12 @@ class HelpDeskFragment : Fragment() {
                 put("messages",    messages)
             }.toString()
 
-            val request = Request.Builder()
-                .url(GROQ_URL)
-                .addHeader("Authorization", "Bearer $apiKey")
-                .addHeader("Content-Type",  "application/json")
-                .post(body.toRequestBody("application/json".toMediaType()))
-                .build()
-
-            groqClient.newCall(request).execute().use { response ->
+            GroqConfig.execute { key ->
+                GroqConfig.authorize(Request.Builder().url(GroqConfig.url), key)
+                    .addHeader("Content-Type",  "application/json")
+                    .post(body.toRequestBody("application/json".toMediaType()))
+                    .build()
+            }.use { response ->
                 val bodyStr = response.body?.string() ?: return GroqResult.Failure("Empty body")
                 if (!response.isSuccessful) return GroqResult.Failure("HTTP ${response.code}")
                 val text = JSONObject(bodyStr)
@@ -591,15 +581,30 @@ class HelpDeskFragment : Fragment() {
         }
     }
 
+    /** PATCH 6 — user text is redacted before it is sent (numbers, e-mails, codes, link details). */
+    private fun redactUserTurn(turn: JSONObject): JSONObject {
+        if (turn.optString("role") != "user") return turn
+        return JSONObject(turn.toString()).put("content", SmsRedactor.redact(turn.optString("content")))
+    }
+
     private fun buildSystemPrompt(): String = """
         You are the CHIPHERLOCK Help Desk assistant a friendly security guide inside the CHIPHERLOCK Android app for Filipino users.
 
         CHIPHERLOCK features:
         - SMS scam scanner (AI + keyword rules, 15 PH scam categories)
-        - Encrypted password vault (AES-256, biometric unlock, decoy vault)
+        - Encrypted password vault (AES-256, biometric unlock)
         - WiFi threat scanner (evil twin, suspicious SSID detection)
         - Protection against GCash, BDO, BPI, Maya, and other PH financial fraud
-        - Canary credential system, remote kill switch
+        - Canary entries: a tripwire the user marks on a throwaway account. A local alert
+          appears on this phone when an autofill request matches it.
+
+        THINGS CHIPHERLOCK DOES NOT DO (CRITICAL, never say or imply otherwise):
+        - No decoy or second vault, and no duress password. There is one vault.
+        - No remote lock and no remote wipe. If a phone is lost or stolen, advise: use the phone's
+          finder service (e.g. Google Find Hub), change important passwords from a safe device, and
+          call the bank, GCash or Maya and the mobile carrier. The vault can only be erased on the
+          phone itself: Vault tab menu, Erase vault (needs the Master Key).
+        - Canary alerts stay on this phone. They do not email, text or notify anyone else.
 
         LANGUAGE RULE (CRITICAL):
         Always respond in the EXACT language or mix the user wrote in.
@@ -647,7 +652,8 @@ class HelpDeskFragment : Fragment() {
         readArticleIds.add(id)
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString("read_ids", readArticleIds.joinToString(","))
-            .putInt(KEY_LESSONS, readArticleIds.size)
+            // The lesson count / Report is driven by LessonProgress (Home-tab cards with a check mark),
+            // so a chat answer no longer bumps it.
             .apply()
     }
 

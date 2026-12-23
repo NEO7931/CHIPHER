@@ -47,12 +47,8 @@ class LoginScreen(
     init {
         b.btnLoginSubmit.setOnClickListener { submit() }
         b.btnLoginBiometric.setOnClickListener { unlockWithBiometric() }
-        b.btnLoginTerms.setOnClickListener {
-            showLegal(R.string.login_terms, R.string.terms_placeholder)
-        }
-        b.btnLoginPrivacy.setOnClickListener {
-            showLegal(R.string.login_privacy, R.string.privacy_placeholder)
-        }
+        b.btnLoginTerms.setOnClickListener { showLegal(terms = true) }
+        b.btnLoginPrivacy.setOnClickListener { showLegal(terms = false) }
         b.etLoginKey.setOnEditorActionListener { _, actionId, _ ->
             when (actionId) {
                 EditorInfo.IME_ACTION_DONE -> { submit(); true }
@@ -133,15 +129,47 @@ class LoginScreen(
             .start()
     }
 
-    private fun showLegal(titleRes: Int, bodyRes: Int) {
+    /**
+     * The always-available Terms / Privacy Policy pop-up (the two links at the bottom of this screen).
+     * Has a Translate button that switches the text between English and Filipino.
+     */
+    private fun showLegal(terms: Boolean) {
         val content = activity.layoutInflater.inflate(R.layout.dialog_legal, null)
-        content.findViewById<android.widget.TextView>(R.id.tvLegalBody).setText(bodyRes)
-        VaultDialogUi.builder(activity)
-            .setTitle(titleRes)
+        val body = content.findViewById<android.widget.TextView>(R.id.tvLegalBody)
+        val translate = content.findViewById<android.widget.Button>(R.id.btnLegalDialogTranslate)
+
+        // text lives in res/raw/*.txt (English applies; Filipino is a translation)
+        val en = LegalConsent.readText(activity, if (terms) LegalConsent.termsRes(false) else LegalConsent.privacyRes(false))
+        val fil = LegalConsent.readText(activity, if (terms) LegalConsent.termsRes(true) else LegalConsent.privacyRes(true))
+        val filAvailable = fil.isNotBlank()
+        var showFil = filAvailable && LegalConsent.prefersFilipino(activity)
+        translate.visibility = if (filAvailable) View.VISIBLE else View.GONE
+
+        val titleEn = if (terms) R.string.login_terms else R.string.login_privacy
+        val titleFil = if (terms) R.string.login_terms_fil else R.string.login_privacy_fil
+
+        val dialog = VaultDialogUi.builder(activity)
+            .setTitle(if (showFil) titleFil else titleEn)
             .setView(content)
-            .setPositiveButton(R.string.legal_close, null)
+            .setPositiveButton(if (showFil) R.string.legal_close_fil else R.string.legal_close, null)
             .create()
-            .also { VaultDialogUi.showStyled(it) }
+
+        fun render() {
+            body.text = if (showFil) fil else en
+            translate.setText(if (showFil) R.string.legal_translate_to_en else R.string.legal_translate_to_fil)
+            dialog.setTitle(activity.getString(if (showFil) titleFil else titleEn))
+            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE)
+                ?.setText(if (showFil) R.string.legal_close_fil else R.string.legal_close)
+        }
+        translate.setOnClickListener {
+            showFil = !showFil
+            LegalConsent.setPrefersFilipino(activity, showFil)
+            render()
+            content.scrollTo(0, 0)
+        }
+        body.text = if (showFil) fil else en
+        translate.setText(if (showFil) R.string.legal_translate_to_en else R.string.legal_translate_to_fil)
+        VaultDialogUi.showStyled(dialog)
     }
 
     private fun submit() {
@@ -181,8 +209,13 @@ class LoginScreen(
     private fun createMasterKey() {
         val pw1 = b.etLoginKey.text?.toString().orEmpty()
         val pw2 = b.etLoginConfirm.text?.toString().orEmpty()
-        if (pw1.length < 8) {
-            showError(activity.getString(R.string.login_error_short)); shake(); return
+        val problem = MasterKeyPolicy.check(pw1)
+        if (problem != null) {
+            showError(
+                if (problem.tooShort) activity.getString(R.string.login_error_short)
+                else activity.getString(R.string.login_error_weak, problem.hint)
+            )
+            shake(); return
         }
         if (pw1 != pw2) {
             showError(activity.getString(R.string.login_error_mismatch)); shake(); return

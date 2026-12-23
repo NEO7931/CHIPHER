@@ -17,8 +17,9 @@ import javax.crypto.SecretKey
  * count from outside the app yields an invalid signature; LockoutCounter then
  * treats the file as compromised and forces a 24-hour lockout.
  *
- * Argon2id integration: the cost factor [argon2MemoryKb] is computed from the
- * current failure count. Doubles every 3 failures, ceiling at 1 GB.
+ * This is a UI-level brake only. Someone who copies the vault files can try
+ * passwords offline without it; the Argon2id cost and Master Key strength are
+ * the real protection (see MasterKeyPolicy).
  */
 object LockoutCounter {
 
@@ -32,11 +33,9 @@ object LockoutCounter {
     private const val KEYSTORE_TYPE   = "AndroidKeyStore"
     private const val HMAC_ALG        = KeyProperties.KEY_ALGORITHM_HMAC_SHA256
 
-    private const val COOLDOWN_AFTER  = 5        // failures
-    private const val HARD_LOCK_AFTER = 10       // failures → 24 h
-    private const val HARD_LOCK_MS    = 24L * 3600 * 1000
-    // Cooldown ramp: 30 s after attempt 5, doubling per attempt up to 5 minutes.
-    private val COOLDOWN_SCHEDULE_MS  = longArrayOf(30_000, 60_000, 120_000, 240_000, 300_000)
+    // PATCH 12 — the schedule (5 failures → 30 s ramp up to 5 min, 10 failures → 24 h) now
+    // lives in LockoutPolicy so it can be unit-tested.
+    private const val HARD_LOCK_MS    = LockoutPolicy.HARD_LOCK_MS
 
     // ── Public API ──────────────────────────────────────────────────────
 
@@ -49,7 +48,7 @@ object LockoutCounter {
             .putString(KEY_FAIL_SIG, sig)
             .putLong(KEY_LAST_FAIL, System.currentTimeMillis())
             .apply()
-        if (n >= HARD_LOCK_AFTER) {
+        if (LockoutPolicy.isHardLock(n)) {
             prefs.edit().putLong(KEY_HARD_LOCK, System.currentTimeMillis() + HARD_LOCK_MS).apply()
         }
     }
@@ -70,22 +69,29 @@ object LockoutCounter {
         if (hardLockExpiry > System.currentTimeMillis()) {
             return hardLockExpiry - System.currentTimeMillis()
         }
-        val n = currentValidCount(ctx) ?: return HARD_LOCK_MS   // tampered: hard lock
-        if (n < COOLDOWN_AFTER) return 0L
-        val idx = (n - COOLDOWN_AFTER).coerceAtMost(COOLDOWN_SCHEDULE_MS.size - 1)
-        val cooldown = COOLDOWN_SCHEDULE_MS[idx]
-        val lastFail = prefs.getLong(KEY_LAST_FAIL, 0L)
-        val unlockAt = lastFail + cooldown
-        return (unlockAt - System.currentTimeMillis()).coerceAtLeast(0L)
+        val n = currentValidCount(ctx)
+        if (n == null) {
+            // PATCH 3 — count missing its signature or signed with a lost Keystore key.
+            // Start one real 24 h lock; when it ends, re-seed the counter. Before this,
+            // the lock never ended, which could lock the user out for good.
+            if (hardLockExpiry == 0L) {
+                prefs.edit().putLong(KEY_HARD_LOCK, System.currentTimeMillis() + HARD_LOCK_MS).apply()
+                return HARD_LOCK_MS
+            }
+            reseed(ctx)
+            return 0L
+        }
+        return LockoutPolicy.remainingMs(n, prefs.getLong(KEY_LAST_FAIL, 0L), System.currentTimeMillis())
     }
 
-    /** Current Argon2id memory cost in KiB. Used when deriving a master-password KDF. */
-    fun argon2MemoryKb(ctx: Context): Int {
-        val n = currentValidCount(ctx) ?: 0
-        val doublings = n / 3
-        val base = 64L * 1024     // 64 MiB
-        val scaled = base shl doublings.coerceAtMost(14)   // hard ceiling
-        return scaled.coerceAtMost(1024L * 1024).toInt()   // ≤ 1 GiB
+    /** Writes a fresh signed zero count and clears the lock (used after an expired tamper lock). */
+    private fun reseed(ctx: Context) {
+        prefs(ctx).edit()
+            .putInt(KEY_FAIL_COUNT, 0)
+            .putString(KEY_FAIL_SIG, sign(ctx, 0))
+            .putLong(KEY_LAST_FAIL, 0L)
+            .remove(KEY_HARD_LOCK)
+            .apply()
     }
 
     // ── Internals ───────────────────────────────────────────────────────

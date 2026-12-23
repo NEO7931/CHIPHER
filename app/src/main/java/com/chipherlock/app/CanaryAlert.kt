@@ -40,6 +40,14 @@ object CanaryAlert {
         )
 
         val attacker = attackerPackage ?: "unknown"
+
+        // PATCH 10 — a locked screen shows only that an alert exists, not which service or app.
+        val publicNotif = NotificationCompat.Builder(ctx, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Security alert")
+            .setContentText("CipherLock security alert — unlock to view")
+            .build()
+
         val notif = NotificationCompat.Builder(ctx, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("Security alert — possible breach")
@@ -53,6 +61,8 @@ object CanaryAlert {
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setAutoCancel(true)
             .setContentIntent(pi)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotif)
             .build()
 
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -75,6 +85,7 @@ object CanaryAlert {
             CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH
         ).apply {
             description = "CipherLock canary tripwire alerts"
+            lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE   // PATCH 10
             enableVibration(true)
             enableLights(true)
         })

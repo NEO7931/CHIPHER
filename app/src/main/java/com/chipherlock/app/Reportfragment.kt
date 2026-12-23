@@ -36,7 +36,7 @@ class ReportFragment : Fragment() {
         val weakServices: List<String>,
         val threatsThisWeek: Int,
         val lessonsCompleted: Int,
-        val totalLessons: Int = 18
+        val totalLessons: Int = LessonProgress.total()   // = number of Help Desk lesson cards
     )
 
     private fun m(dp: Int, density: Float) = (dp * density).toInt()
@@ -119,7 +119,7 @@ class ReportFragment : Fragment() {
 
         // No passwords saved = 0 score contribution (not a free 60), penalises overall
         val pwScore     = if (pwStats.total == 0) 0 else strengthPct
-        val lessonScore = (lessonsCompleted * 100 / 18).coerceAtMost(100)
+        val lessonScore = (lessonsCompleted * 100 / LessonProgress.total().coerceAtLeast(1)).coerceAtMost(100)
         val threatScore = when {
             threatsThisWeek == 0 -> 100
             threatsThisWeek <= 2 ->  90
@@ -192,11 +192,8 @@ class ReportFragment : Fragment() {
                 pw.any { !it.isLetterOrDigit() }
 
 
-    // Reads the lesson count written by HelpDeskFragment.
-    // Report mirrors this counter for the Security Score.
-    private fun getLessonsCompleted(ctx: Context): Int =
-        ctx.getSharedPreferences("helpdesk_prefs", Context.MODE_PRIVATE)
-            .getInt("helpdesk_lessons_read", 0)
+    // Lessons the user has ticked as read (checkbox on each Help Desk home card).
+    private fun getLessonsCompleted(ctx: Context): Int = LessonProgress.completed(ctx)
 
     // ════════════════════════════════════════════════════════════════════
     // UI — HEADER CARD
@@ -446,7 +443,7 @@ class ReportFragment : Fragment() {
         recs += if (remaining > 0)
             Rec(
                 "$remaining Lesson${if (remaining > 1) "s" else ""} Remaining",
-                "Read all ${data.totalLessons} Help Desk articles to earn your Cyber Defender badge.",
+                "Open and read all ${data.totalLessons} Help Desk lessons (tick Mark as read at the bottom of each one) to earn your Cyber Defender badge.",
                 CipherPalette.surfaceHigh
             )
         else
@@ -546,7 +543,9 @@ class ReportFragment : Fragment() {
             setOnClickListener { exportPdf(ctx, data) }
         })
 
-        // Remote Kill Switch card
+        // Lost / stolen device card.
+        // PATCH 9: states only what the app really does. There is no remote lock or
+        // remote wipe, so no kill-switch URL, no "edit the status" steps, no copy button.
         container.addView(LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(CipherPalette.dangerContainer)
@@ -573,9 +572,10 @@ class ReportFragment : Fragment() {
             })
 
             addView(TextView(ctx).apply {
-                text = "This app checks a remote kill switch automatically. " +
-                        "If your phone is stolen, lock your vault remotely from " +
-                        "any browser — no app needed."
+                text = "CipherLock cannot lock or erase your vault from a distance. " +
+                        "Your saved passwords stay encrypted on the phone and are " +
+                        "protected by your Master Key, so act quickly on the accounts " +
+                        "they belong to."
                 textSize = 12f
                 setTextColor(CipherPalette.danger)
                 layoutParams = LinearLayout.LayoutParams(
@@ -585,7 +585,7 @@ class ReportFragment : Fragment() {
             })
 
             addView(TextView(ctx).apply {
-                text = "How to lock remotely:"
+                text = "What to do:"
                 textSize = 12f; setTypeface(null, android.graphics.Typeface.BOLD)
                 setTextColor(CipherPalette.danger)
                 layoutParams = LinearLayout.LayoutParams(
@@ -595,48 +595,22 @@ class ReportFragment : Fragment() {
             })
 
             addView(TextView(ctx).apply {
-                text = "1. Open the URL below on any device\n" +
-                        "2. Change  \"status\": \"ok\"  →  \"status\": \"revoked\"\n" +
-                        "3. Save — vault locks within 24 hours"
+                text = "1. From another device, use your phone's finder service " +
+                        "(for example Google Find Hub on Android) to lock or erase the phone\n" +
+                        "2. Change the passwords of your important accounts (email, GCash, " +
+                        "banks) from a safe device\n" +
+                        "3. Call your bank, GCash or Maya, and your mobile carrier to " +
+                        "freeze accounts and block the SIM\n" +
+                        "4. If the phone is still with you but at risk: Vault tab menu " +
+                        "\u2192 Erase vault\u2026 (asks for your Master Key, cannot be undone)"
                 textSize = 12f
                 setTextColor(CipherPalette.danger)
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).also { it.bottomMargin = m(10, dp) }
-            })
-
-            val revUrl = "https://gist.github.com/NEO7931/ca8812045ee3fcb913f053e6bda995b1"
-            addView(TextView(ctx).apply {
-                text = revUrl
-                textSize = 10f
-                setTextColor(CipherPalette.primary)
-                typeface = android.graphics.Typeface.MONOSPACE
-                setTextIsSelectable(true)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).also { it.bottomMargin = m(10, dp) }
-            })
-
-            addView(Button(ctx).apply {
-                text = "Copy Kill Switch URL"
-                textSize = 12f; setTextColor(CipherPalette.textPrimary)
-                backgroundTintList = ColorStateList.valueOf(CipherPalette.danger)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, m(42, dp)
                 )
-                setOnClickListener {
-                    val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
-                            as android.content.ClipboardManager
-                    cm.setPrimaryClip(android.content.ClipData.newPlainText("kill_switch", revUrl))
-                    android.widget.Toast.makeText(ctx,
-                        "URL copied — open it on another device to lock remotely",
-                        android.widget.Toast.LENGTH_LONG).show()
-                }
             })
         })
-
         return container
     }
 

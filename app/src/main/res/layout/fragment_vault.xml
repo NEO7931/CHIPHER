@@ -10,11 +10,17 @@
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical"
+        android:orientation="horizontal"
         android:paddingStart="@dimen/screen_padding"
         android:paddingTop="20dp"
         android:paddingEnd="@dimen/screen_padding"
         android:paddingBottom="14dp">
+
+      <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical">
 
         <TextView
             android:layout_width="wrap_content"
@@ -28,6 +34,19 @@
             android:layout_marginTop="4dp"
             android:text="@string/vault_subtitle"
             android:textAppearance="@style/TextAppearance.CHIPHERLOCK.Body" />
+      </LinearLayout>
+
+        <!-- PATCH 4: vault options (change Master Key / erase vault) -->
+        <TextView
+            android:id="@+id/btnVaultMenu"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:clickable="true"
+            android:contentDescription="Vault options"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="⋮"
+            android:textAppearance="@style/TextAppearance.CHIPHERLOCK.Title" />
     </LinearLayout>
 
     <androidx.coordinatorlayout.widget.CoordinatorLayout

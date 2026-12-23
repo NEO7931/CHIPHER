@@ -35,10 +35,6 @@ class VaultFragment : Fragment() {
 
     private val entries = mutableListOf<PasswordEntry>()
 
-    // REM-004 — clipboard wipe scheduler. Use the main looper so cancel() is race-free.
-    private val clipboardWipeHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private var pendingClipboardWipe: Runnable? = null
-
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?
     ): View? = inflater.inflate(R.layout.fragment_vault, container, false)
@@ -74,6 +70,7 @@ class VaultFragment : Fragment() {
             }
         }
         fabAdd.setOnLongClickListener { showQuickGenerateDialog(); true }
+        view.findViewById<View>(R.id.btnVaultMenu).setOnClickListener { showVaultMenu(it) }   // PATCH 4
 
         loadEntries()
         refreshEmpty()
@@ -83,9 +80,6 @@ class VaultFragment : Fragment() {
         // REM-001 — wipe every CharArray before the fragment view is reclaimed.
         entries.forEach { it.wipe() }
         entries.clear()
-        // REM-004 — cancel any pending clipboard wipe.
-        pendingClipboardWipe?.let { clipboardWipeHandler.removeCallbacks(it) }
-        pendingClipboardWipe = null
         super.onDestroyView()
     }
 
@@ -653,40 +647,28 @@ class VaultFragment : Fragment() {
     // Helpers
     // ─────────────────────────────────────────────────────────────────────────
     private fun copyToClipboard(text: CharArray, showToast: Boolean = true) {
-
-
         val ctx = requireContext()
-        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = ClipData.newPlainText(CLIP_TAG, String(text))
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
-            val extras = android.os.PersistableBundle()
-            extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-            clip.description.extras = extras
-        }
-        cm.setPrimaryClip(clip)
-
+        // PATCH 1 — wipe timer now lives in ClipboardWiper (survives leaving this screen).
+        ClipboardWiper.copySensitive(ctx, text)
         if (showToast) {
             Toast.makeText(ctx, "Password copied — clears in 30 seconds", Toast.LENGTH_SHORT).show()
         }
+    }
 
-        pendingClipboardWipe?.let { clipboardWipeHandler.removeCallbacks(it) }
-
-        val wipe = Runnable {
-            val current = cm.primaryClip
-            val isOurs = current != null && (0 until current.itemCount).any { i ->
-                current.description.label == CLIP_TAG
+    // PATCH 4 — options menu: change Master Key / erase vault.
+    private fun showVaultMenu(anchor: View) {
+        val act = requireActivity() as androidx.fragment.app.FragmentActivity
+        val popup = android.widget.PopupMenu(act, anchor)
+        popup.menu.add(0, 1, 0, "Change Master Key")
+        popup.menu.add(0, 2, 1, "Erase vault…")
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> VaultSecurityDialogs.showChangeMasterKey(act)
+                2 -> VaultSecurityDialogs.showEraseVault(act) { act.recreate() }
             }
-            if (isOurs) {
-                if (android.os.Build.VERSION.SDK_INT >= 28) {
-                    cm.clearPrimaryClip()
-                } else {
-                    cm.setPrimaryClip(ClipData.newPlainText("", ""))
-                }
-            }
-            pendingClipboardWipe = null
+            true
         }
-        pendingClipboardWipe = wipe
-        clipboardWipeHandler.postDelayed(wipe, CLIPBOARD_WIPE_DELAY_MS)
+        popup.show()
     }
 
     private fun refreshEmpty() {
@@ -708,13 +690,19 @@ class VaultFragment : Fragment() {
                 onSuccess = {
                     RevocationCheck.clearRemoteLock(ctx)
                     Toast.makeText(ctx, "Remote lock cleared.", Toast.LENGTH_SHORT).show()
+                },
+                // PATCH 10 — show why it could not confirm (ignore plain cancels).
+                onError   = { code, msg ->
+                    if (code != androidx.biometric.BiometricPrompt.ERROR_USER_CANCELED &&
+                        code != androidx.biometric.BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                        code != androidx.biometric.BiometricPrompt.ERROR_CANCELED) {
+                        Toast.makeText(ctx, msg.toString(), Toast.LENGTH_LONG).show()
+                    }
                 }
             )
         }.show()
     }
     companion object {
-        private const val CLIP_TAG = "chipherlock_pw"
-        private const val CLIPBOARD_WIPE_DELAY_MS = 30_000L
         fun newInstance() = VaultFragment()
 
         // loadEntriesStatic is used by ChipherLockAutofillService.

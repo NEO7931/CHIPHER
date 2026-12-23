@@ -66,6 +66,11 @@ class SmsReceiver : BroadcastReceiver() {
             System.currentTimeMillis()
         }
 
+        // HOTFIX: one SMS must give one alert. If the same message is delivered to us
+        // again (same sender, same carrier timestamp, same text) within a minute, stop
+        // here: no second inbox row, notification, history entry or badge count.
+        if (isDuplicateDelivery(context, sender, body, timestamp)) return
+
         // If we're the default SMS app, *we* are responsible for writing the
         // incoming SMS to the inbox content provider. Without this, the SMS
         // is only ever in memory as a broadcast and never appears in Inbox.
@@ -77,9 +82,9 @@ class SmsReceiver : BroadcastReceiver() {
         // Reads access_list_prefs (V7). Falls back to blacklist_prefs if not
         // yet migrated. ALLOW → skip analysis, fire refresh. BLOCK → drop.
         try {
-            val accessPrefs = context.getSharedPreferences("access_list_prefs", Context.MODE_PRIVATE)
+            val accessPrefs = SecurePrefs.open(context, "access_list_prefs")
             val accessJson  = accessPrefs.getString("access_list_json", null)
-                ?: context.getSharedPreferences("blacklist_prefs", Context.MODE_PRIVATE)
+                ?: SecurePrefs.open(context, "blacklist_prefs")
                     .getString("blacklist_json", "[]")
                 ?: "[]"
             val accessArray = JSONArray(accessJson)
@@ -90,6 +95,10 @@ class SmsReceiver : BroadcastReceiver() {
                 if (!entrySender.trim().equals(sender.trim(), ignoreCase = true)) continue
                 when (entry.optString("type", "BLOCK")) {
                     "ALLOW" -> {
+                        // PATCH 7 — sender names can be faked. An allowed sender whose message
+                        // has a link AND strong scam wording is checked like any other message.
+                        val allowCheck = analyzeMessage(sender, body, context)
+                        if (allowCheck.total >= 60 && allowCheck.factors.any { ScoreGuards.isUrlSignal(it.label) }) break
                         NotificationCounter.increment(context, SmsCategory.INBOX)
                         val refreshIntent = Intent("com.chipherlock.SMS_RECEIVED_REFRESH").apply {
                             putExtra("sender", sender)
@@ -105,72 +114,102 @@ class SmsReceiver : BroadcastReceiver() {
             e.printStackTrace()
         }
 
-        // --- Keyword analysis (always synchronous, cheap) ---
-        val keywordBreakdown = analyzeMessage(sender, body, context)
-
-        val settingsPrefs = context.getSharedPreferences("chipherlock_settings", Context.MODE_PRIVATE)
-        val autoQuarantine = settingsPrefs.getBoolean("auto_quarantine_enabled", false)
-
-        // --- Decide whether to invoke Groq ---
-        // AI runs on EVERY incoming SMS that isn't blacklisted. The keyword
-        // list cannot catch socially-engineered scams that contain no URL
-        // and no flagged words (e.g. "Hi po, may extra job ako para sa'yo,
-        // text mo lang ako" — pure social engineering, scores 0 on keywords).
-        // Gating AI behind a keyword threshold meant those slipped through
-        // silently. The AI is the safety net, not the second opinion.
-        //
-        // Cost: one Groq call per non-blacklisted incoming SMS. Free tier
-        // is 14,400/day so this is comfortable for normal use.
-        val needsAiVerification = GroqScamAnalyzer.isConfigured()
-
-        if (!needsAiVerification) {
-            // Fast synchronous path — original keyword-only behavior preserved.
-            try {
-                finalizeMessage(context.applicationContext, sender, body, keywordBreakdown, autoQuarantine)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-            return
-        }
-
-        // --- AI verification path ---
-        // goAsync() keeps the broadcast alive for the network call. We bound
-        // the wait at 8 seconds so we always release the broadcast in time —
-        // if Groq stalls, we fall back to the keyword breakdown.
-        //
-        // IMPORTANT: capture applicationContext, NOT the receiver context.
-        // The receiver context is only valid for the duration of onReceive();
-        // once we return from this method, accessing it can throw or no-op.
-        // applicationContext lives for the lifetime of the process.
+        // --- Verify EVERY incoming SMS, off the main thread ---
+        // goAsync() keeps the broadcast alive while we work. Both paths (rules-only and
+        // rules + AI) run here, so the smsId lookup in finalizeMessage can wait for Android
+        // to finish writing the message into the inbox (on the main thread it found nothing,
+        // so the message was never marked as a scam).
+        // IMPORTANT: use applicationContext - the receiver context is only valid inside onReceive().
         val appCtx = context.applicationContext
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
-            val finalBd: ScoreBreakdown = try {
-                val isContact = ContactsHelper.isContact(appCtx, sender)
-                val ai = withTimeoutOrNull(8_000L) {
-                    GroqScamAnalyzer.analyze(body, isContact = isContact)
-                }
-                if (ai != null) {
-                    SmsFragment.fuseBreakdowns(keywordBreakdown, ai, sender)
-                } else {
-                    keywordBreakdown
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-                keywordBreakdown
-            }
-
-            // finalizeMessage does notification + SharedPreferences writes +
-            // broadcast — all of which are safe on a background thread.
-            // Wrap in its own try so a failure here can't leak the goAsync
-            // pending result and ANR the receiver.
             try {
+                // 1) Rules: keyword list + RuleEngine regex rules + scam-shaped patterns
+                val keywordBreakdown = analyzeMessage(sender, body, appCtx)
+
+                val settingsPrefs = appCtx.getSharedPreferences("chipherlock_settings", Context.MODE_PRIVATE)
+                val autoQuarantine = settingsPrefs.getBoolean("auto_quarantine_enabled", false)
+
+                // 2) AI (only if the user switched AI scan on under Privacy choices), then the
+                //    on-device model as a raise-only second opinion.
+                val finalBd: ScoreBreakdown = if (!GroqScamAnalyzer.isConfigured(appCtx)) {
+                    // Say WHY there is no AI verdict - this line shows in the score breakdown.
+                    val base = keywordBreakdown.copy(
+                        factors = keywordBreakdown.factors +
+                            ScoreFactor("AI scan is off or not set up - rules only", 0)
+                    )
+                    withOnDeviceModel(appCtx, body, sender, base, aiAvailable = false)
+                } else {
+                    try {
+                        val isContact = ContactsHelper.isContact(appCtx, sender)
+                        // The receiver has ~10 s in total: 6 s for the AI, the rest for saving.
+                        val ai = withTimeoutOrNull(6_000L) {
+                            GroqScamAnalyzer.analyze(appCtx, body, isContact = isContact)
+                        }
+                        val base = if (ai != null) {
+                            SmsFragment.fuseBreakdowns(keywordBreakdown, ai, sender)
+                        } else {
+                            keywordBreakdown.copy(
+                                factors = keywordBreakdown.factors +
+                                    ScoreFactor("AI unavailable - timed out, rules only", 0)
+                            )
+                        }
+                        withOnDeviceModel(appCtx, body, sender, base, aiAvailable = ai?.success == true)
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                        withOnDeviceModel(appCtx, body, sender, keywordBreakdown, aiAvailable = false)
+                    }
+                }
+
                 finalizeMessage(appCtx, sender, body, finalBd, autoQuarantine)
             } catch (e: Exception) {
                 e.printStackTrace()
             } finally {
-                pending.finish()
+                pending.finish()   // always release the broadcast
             }
+        }
+    }
+
+    // On-device model: runs offline, raise-only (see ScoreFusion.applyOnDeviceModel).
+    // A failure here must never stop the message from being saved, so fall back to [base].
+    private fun withOnDeviceModel(
+        ctx: Context, body: String, sender: String?, base: ScoreBreakdown, aiAvailable: Boolean
+    ): ScoreBreakdown = try {
+        LocalMlScorer.apply(ctx, body, sender, base, aiAvailable = aiAvailable)
+    } catch (e: Exception) {
+        e.printStackTrace()
+        base
+    }
+
+    // HOTFIX: remembers a short hash of the last few messages (never the text) so a
+    // repeated delivery of the same SMS is ignored. A real second message always has a
+    // different carrier timestamp, so it is never mistaken for a repeat.
+    private fun isDuplicateDelivery(
+        context: Context, sender: String, body: String, timestamp: Long
+    ): Boolean {
+        return try {
+            val windowMs = 60_000L
+            val now = System.currentTimeMillis()
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("$sender|$timestamp|$body".toByteArray(Charsets.UTF_8))
+            val key = digest.joinToString("") { "%02x".format(it) }.take(24)
+
+            val prefs = context.getSharedPreferences("chipherlock_recent_sms", Context.MODE_PRIVATE)
+            val recent = LinkedHashMap<String, Long>()
+            for ((k, v) in prefs.all) {
+                val t = v as? Long ?: continue
+                if (now - t < windowMs) recent[k] = t
+            }
+            val duplicate = recent.containsKey(key)
+            if (!duplicate) recent[key] = now
+
+            val editor = prefs.edit().clear()
+            recent.entries.sortedByDescending { it.value }.take(20)
+                .forEach { editor.putLong(it.key, it.value) }
+            editor.apply()
+            duplicate
+        } catch (e: Exception) {
+            false   // if the check itself fails, handle the message normally
         }
     }
 
@@ -185,26 +224,6 @@ class SmsReceiver : BroadcastReceiver() {
         breakdown: ScoreBreakdown,
         autoQuarantine: Boolean
     ) {
-        // Record this message's risk in the per-message index so the
-        // conversation viewer can filter spoofed-sender threads correctly.
-        // We look up smsId by querying the SMS provider for the just-written
-        // row — incoming messages don't carry their final smsId at receive
-        // time; the OS assigns it when the row lands in the inbox.
-        try {
-            context.contentResolver.query(
-                android.net.Uri.parse("content://sms/inbox"),
-                arrayOf("_id"),
-                "address = ? AND body = ?",
-                arrayOf(sender, body),
-                "date DESC LIMIT 1"
-            )?.use { c ->
-                if (c.moveToFirst()) {
-                    val smsId = c.getLong(0)
-                    SmsFragment.setMessageRisk(context, smsId, breakdown.level)
-                }
-            }
-        } catch (e: Exception) { e.printStackTrace() }
-
         fireNotification(context, sender, body, breakdown)
 
         // --- History log (MEDIUM / HIGH only, non-contacts only) ---
@@ -220,7 +239,7 @@ class SmsReceiver : BroadcastReceiver() {
         // through on the next AI call unless we check the body.
         val bodyKey = body.take(60)
         val bodyAlreadyFlagged: Boolean = try {
-            val qPrefs = context.getSharedPreferences("quarantine_prefs", Context.MODE_PRIVATE)
+            val qPrefs = SecurePrefs.open(context, "quarantine_prefs")
             val qArray = org.json.JSONArray(qPrefs.getString("quarantine_json", "[]") ?: "[]")
             val inQuarantine = (0 until qArray.length()).any { i ->
                 val e = qArray.optJSONObject(i) ?: return@any false
@@ -228,12 +247,12 @@ class SmsReceiver : BroadcastReceiver() {
                         e.optString("sender", "") != sender
             }
             if (inQuarantine) true else {
-                val hPrefs = context.getSharedPreferences("scam_history_prefs", Context.MODE_PRIVATE)
+                val hPrefs = SecurePrefs.open(context, "scam_history_prefs")
                 val hArray = org.json.JSONArray(hPrefs.getString("scam_history_json", "[]") ?: "[]")
                 (0 until hArray.length()).any { i ->
                     val e = hArray.optJSONObject(i) ?: return@any false
                     val lvl = e.optString("riskLevel", "LOW")
-                    e.optString("body", "").take(60) == bodyKey &&
+                    e.optString("messagePreview", "").take(60) == bodyKey &&   // PATCH 7: key was "body" (never matched)
                             e.optString("sender", "") != sender &&
                             (lvl == "MEDIUM" || lvl == "HIGH")
                 }
@@ -252,13 +271,23 @@ class SmsReceiver : BroadcastReceiver() {
             )
         } else breakdown
 
-        if (effectiveBreakdown.level != "LOW" && !senderIsContact) {
+        // Record this message's FINAL risk in the per-message index so the Inbox hides it
+        // and the conversation viewer can filter spoofed-sender threads. The OS assigns the
+        // smsId only when the row lands in the inbox - for a non-default SMS app that can
+        // be AFTER this broadcast - so lookupSmsId waits a moment for it.
+        lookupSmsId(context, sender, body, attempts = 5)?.let { smsId ->
+            SmsFragment.setMessageRisk(context, smsId, effectiveBreakdown.level)
+        }
+
+        // PATCH 7 — a contact's number can be spoofed: only LOW/MEDIUM contact messages skip the scam lists.
+        val trustedContact = senderIsContact && effectiveBreakdown.level != "HIGH"
+        if (effectiveBreakdown.level != "LOW" && !trustedContact) {
             saveAlertToHistory(context, sender, body, effectiveBreakdown)
         }
 
         // --- V7: Increment per-category notification counter ---
         // Contacts always route to INBOX regardless of risk score.
-        if (senderIsContact) {
+        if (trustedContact) {
             NotificationCounter.increment(context, SmsCategory.INBOX)
         } else {
             when (effectiveBreakdown.level) {
@@ -282,6 +311,30 @@ class SmsReceiver : BroadcastReceiver() {
         }
         androidx.localbroadcastmanager.content.LocalBroadcastManager
             .getInstance(context).sendBroadcast(refreshIntent)
+    }
+
+    // Finds the inbox row for this message. Retries because, when CipherLock is not the
+    // default SMS app, Android may write the row a moment after SMS_RECEIVED fires.
+    // Call only from a background thread (it sleeps between tries).
+    private fun lookupSmsId(context: Context, sender: String, body: String, attempts: Int): Long? {
+        repeat(attempts) { i ->
+            try {
+                context.contentResolver.query(
+                    android.net.Uri.parse("content://sms/inbox"),
+                    arrayOf("_id"),
+                    "address = ? AND body = ?",
+                    arrayOf(sender, body),
+                    "date DESC LIMIT 1"
+                )?.use { c -> if (c.moveToFirst()) return c.getLong(0) }
+            } catch (e: Exception) {
+                e.printStackTrace()
+                return null
+            }
+            if (i < attempts - 1) {
+                try { Thread.sleep(300) } catch (_: InterruptedException) { return null }
+            }
+        }
+        return null
     }
 
     // Writes the incoming SMS to Android's inbox provider so the user's Inbox
@@ -496,12 +549,12 @@ class SmsReceiver : BroadcastReceiver() {
 
         // Scan Filipino keywords
         for ((kw, pts) in filipinoKeywords) {
-            if (lower.contains(kw)) recordHit(kw, pts)
+            if (ScoreGuards.containsKeyword(lower, kw)) recordHit(kw, pts)
         }
 
         // Scan English keywords
         for ((kw, pts) in englishKeywords) {
-            if (lower.contains(kw)) recordHit(kw, pts)
+            if (ScoreGuards.containsKeyword(lower, kw)) recordHit(kw, pts)
         }
 
         // --- Structural signals ---
@@ -510,6 +563,37 @@ class SmsReceiver : BroadcastReceiver() {
             score += 15
             factors.add(ScoreFactor("Suspicious URL detected", 15))
             if (category == "New Message") category = "Phishing Link"
+        }
+
+        // PATCH 7 — text that tries to instruct the AI is itself a scam signal
+        ScoreGuards.injectionFactor(lower)?.let { f ->
+            score += f.points
+            factors.add(f)
+            if (category == "New Message") category = "Suspicious"
+        }
+
+        // Scam-shaped wording that needs no keyword or link (shared with the manual scan)
+        ScoreGuards.patternHits(lower, sender).forEach { h ->
+            score += h.points
+            factors.add(ScoreFactor(h.label, h.points))
+            if (category == "New Message") category = h.category
+        }
+
+        // Sourced regex rules (BSP / NTC / GSMA, assets/rules_v1.json). The manual scan ran
+        // these but the receiver never did, and RuleEngine was only loaded once the SMS tab
+        // had been opened - so a message arriving in the background skipped them.
+        if (ctx != null) {
+            RuleEngine.load(ctx.applicationContext)
+            RuleEngine.evaluate(body).forEach { match ->
+                val label = "[${match.ruleId}] ${match.description}"
+                if (factors.none { it.label == label }) {
+                    factors.add(ScoreFactor(label, match.weight))
+                    score += match.weight
+                    if (category == "New Message" && match.category.isNotEmpty()) {
+                        category = match.category
+                    }
+                }
+            }
         }
 
         // Bracket-obfuscated URLs: domain[.]com or domain[dot]com
@@ -583,26 +667,24 @@ class SmsReceiver : BroadcastReceiver() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 channelId, "Scam Alerts", NotificationManager.IMPORTANCE_HIGH
-            )
+            ).apply {
+                // PATCH 10 — hide sender and text on a secure lock screen (new installs;
+                // the per-notification setting below covers existing ones).
+                lockscreenVisibility = NotificationCompat.VISIBILITY_PRIVATE
+            }
             nm.createNotificationChannel(channel)
         }
 
         val tapIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
             if (breakdown.level != "LOW") {
-                putExtra("navigate_to_history", true)
+                putExtra(MainActivity.EXTRA_OPEN_TAB, MainActivity.TAB_HISTORY)
             }
         }
         val pendingIntent = PendingIntent.getActivity(
             context, 0, tapIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
-        // Store pending alert for History tab navigation
-        if (breakdown.level != "LOW") {
-            context.getSharedPreferences("scam_alert_prefs", Context.MODE_PRIVATE)
-                .edit().putString("pending_alert", sender).apply()
-        }
 
         val (title, shortText) = when (breakdown.level) {
             "HIGH"   -> "HIGH RISK SMS from $sender" to
@@ -644,6 +726,17 @@ class SmsReceiver : BroadcastReceiver() {
             else     -> 0xFF2E7D32.toInt()   // green (LOW / informational)
         }
 
+        // PATCH 10 — what a locked screen shows: no sender, no message text, no score.
+        val publicNotif = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setColor(accentColor)
+            .setContentTitle("CipherLock")
+            .setContentText(
+                if (breakdown.level == "LOW") "New message — unlock to view"
+                else "Possible scam message — unlock to view"
+            )
+            .build()
+
         val notif = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setColor(accentColor)
@@ -656,10 +749,15 @@ class SmsReceiver : BroadcastReceiver() {
                 else NotificationCompat.PRIORITY_DEFAULT
             )
             .setAutoCancel(true)
+            .setOnlyAlertOnce(true)          // HOTFIX: an update never re-buzzes
             .setContentIntent(pendingIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotif)
             .build()
 
-        nm.notify(System.currentTimeMillis().toInt(), notif)
+        // HOTFIX: the id comes from the message, not the clock, so showing the same
+        // message again REPLACES its notification instead of stacking a new one.
+        nm.notify("chipherlock.sms", "$sender|$body".hashCode(), notif)
     }
 
     // -----------------------------------------------------------------------
@@ -672,7 +770,7 @@ class SmsReceiver : BroadcastReceiver() {
         body: String,
         breakdown: ScoreBreakdown
     ) {
-        val prefs     = context.getSharedPreferences("scam_history_prefs", Context.MODE_PRIVATE)
+        val prefs     = SecurePrefs.open(context, "scam_history_prefs")
         val existing  = JSONArray(prefs.getString("scam_history_json", "[]") ?: "[]")
 
         val factorsArray = JSONArray()
@@ -714,19 +812,9 @@ class SmsReceiver : BroadcastReceiver() {
         // physically remove this row from the phone. Without this, the entry
         // gets saved with smsId=-1 and deleteFromPhone() is a no-op, causing
         // the scam SMS to reappear every time Q-Zone is cleared.
-        val actualSmsId: Long = try {
-            context.contentResolver.query(
-                android.net.Uri.parse("content://sms/inbox"),
-                arrayOf("_id"),
-                "address = ? AND body = ?",
-                arrayOf(sender, body),
-                "date DESC"
-            )?.use { c ->
-                if (c.moveToFirst()) c.getLong(0) else -1L
-            } ?: -1L
-        } catch (e: Exception) { -1L }
+        val actualSmsId: Long = lookupSmsId(context, sender, body, attempts = 5) ?: -1L
 
-        val prefs    = context.getSharedPreferences("quarantine_prefs", Context.MODE_PRIVATE)
+        val prefs    = SecurePrefs.open(context, "quarantine_prefs")
         val existing = JSONArray(prefs.getString("quarantine_json", "[]") ?: "[]")
 
         // Field names MUST match QuarantineEntry.fromJson exactly:
@@ -765,7 +853,7 @@ class SmsReceiver : BroadcastReceiver() {
         if (!VerifiedSenders.isVerified(sender)) {
             try {
                 // V7: auto-block writes to access_list_prefs with type="BLOCK"
-                val accessPrefs   = context.getSharedPreferences("access_list_prefs", Context.MODE_PRIVATE)
+                val accessPrefs   = SecurePrefs.open(context, "access_list_prefs")
                 val accessList    = JSONArray(accessPrefs.getString("access_list_json", "[]") ?: "[]")
                 val alreadyListed = (0 until accessList.length()).any {
                     val e = accessList.optJSONObject(it) ?: return@any false

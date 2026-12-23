@@ -215,24 +215,24 @@ PREVENTION FOR THE FUTURE
         Article(
             id       = "vault-003",
             category = "Vault",
-            title    = "What is the Decoy Vault?",
-            keywords = listOf("decoy", "honey", "fake", "duress", "forced", "coercion", "canary", "trap", "dummy"),
+            title    = "Is there a decoy vault? What is a canary entry?",
+            keywords = listOf("decoy", "honey", "fake", "duress", "forced", "coercion", "canary", "trap", "tripwire", "alert"),
             body     = """
-THE DECOY VAULT
+DECOY VAULT AND CANARY ENTRIES
 ──────────────────────────────
-The Decoy Vault is a hidden safety feature for situations where someone forces you to open your vault under duress.
+NO DECOY VAULT
+  CIPHERLOCK does not have a second "decoy" vault or a duress password. There is one vault, protected by your Master Key. If someone forces you to open it, your personal safety comes first.
+
+CANARY ENTRIES
+  A canary entry is a tripwire you set yourself. When you add or edit an entry, turn on "Mark as canary (alert on use)". Use a throwaway account for this, never a real one.
 
 HOW IT WORKS
-  There are TWO vaults on your device. They look identical — same interface, same appearance, indistinguishable on disk. One is your real vault. One is the decoy.
+  When an app or website on this phone asks CIPHERLOCK to autofill a login and the request matches a canary entry, CIPHERLOCK does not fill the password. It shows a high-priority alert on this phone. Tapping the alert opens the Report tab.
 
-  The decoy contains realistic-looking but fake Philippine credentials (GCash, BDO, Shopee, Gmail, Facebook) with plausible Filipino names and passwords.
-
-CANARY TRAP
-  Some decoy entries are "canary" credentials. If anyone tries to use a canary password (e.g. types it into GCash), CHIPHERLOCK immediately sends you a security alert identifying which app tried to use it.
-
-  This means even if someone steals your phone and opens the decoy vault, you will know the moment they try to use the fake credentials.
-
-NOTE: The decoy vault is an advanced safety net. In an emergency, always prioritise your personal safety over your data.
+WHAT IT CANNOT DO
+  • It does not notice a password that is typed in by hand or used on another device.
+  • It sends no email, text or push message. The alert appears only on this phone.
+  • Autofill needs your Master Key, so the alert can only appear after the vault was unlocked.
             """.trimIndent()
         ),
 
@@ -294,7 +294,7 @@ Your Security Score (0–100) reflects your overall digital security posture. It
      (More threats detected means more scam activity targeting you — not a reflection of your behaviour)
 
   LESSONS COMPLETED (35% weight)
-     Based on how many Help Desk articles or topics you have read in this tab.
+     Based on how many Help Desk lessons (the cards on the Home tab) you have opened and read; each has a Mark as read checkbox at the bottom that you tick when done.
 
 SCORE LABELS
   85–100 → EXCELLENT
@@ -312,25 +312,24 @@ HOW TO IMPROVE
         Article(
             id       = "report-002",
             category = "Report",
-            title    = "What is the Remote Lock and Wipe?",
+            title    = "What if my phone is lost or stolen? (remote lock and wipe)",
             keywords = listOf("remote", "lock", "wipe", "lost", "stolen", "phone", "nawala", "ninakaw", "kill", "switch", "erase"),
             body     = """
-REMOTE LOCK AND WIPE
+LOST OR STOLEN PHONE
 ──────────────────────────────
-If your phone is lost or stolen, the Report tab gives you two emergency controls:
+CIPHERLOCK CANNOT LOCK OR ERASE YOUR VAULT REMOTELY
+  There is no remote lock and no remote wipe. Your saved passwords stay encrypted on the phone and are protected by your Master Key, but nothing you do from another device will lock or erase them.
 
-REMOTE LOCK
-  Locks the vault immediately so no one can access your passwords even if they bypass the screen lock. Your data is NOT deleted — you can unlock again when you recover the phone.
+WHAT TO DO RIGHT NOW
+  1. Use your phone's finder service from another device (for example Google Find Hub on Android) to lock or erase the phone.
+  2. Change the passwords of your important accounts (email, GCash, banks) from a safe device.
+  3. Call your bank, GCash or Maya, and your mobile carrier to freeze accounts and block the SIM.
 
-WIPE VAULT
-  Permanently deletes all vault data. This CANNOT be undone. Use only if you are certain you will not recover the phone and you want to ensure your passwords cannot be extracted.
+ERASE THE VAULT YOURSELF
+  If the phone is still with you but at risk, open the Vault tab menu and choose "Erase vault". It asks for your Master Key and for you to type ERASE. It permanently deletes every saved password on this phone and cannot be undone.
 
-HOW IT WORKS
-  CHIPHERLOCK checks a secure revocation signal periodically. When you trigger a lock or wipe from a trusted device, the signal updates and CHIPHERLOCK enforces it the next time the phone connects to the internet (within 24 hours).
-
-  The 24-hour offline grace period means the phone must connect to the internet at least once for the command to take effect.
-
-IMPORTANT: Always confirm your identity before using these controls. Both actions require re-authentication for security.
+ABOUT THE "MARKED AS LOST" BANNER
+  When you sign in and the phone is online, CIPHERLOCK checks a status file at most once a day. If that file says the device is lost, the Vault tab shows a banner. The banner does not lock or erase anything, and you can clear it after confirming your identity.
             """.trimIndent()
         ),
 

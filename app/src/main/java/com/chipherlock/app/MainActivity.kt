@@ -40,6 +40,14 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // LEGAL GATE - until the user has read and accepted the Terms and Privacy Policy,
+        // nothing else runs: no startup sound, no permission prompts, no Master Key screen.
+        if (!LegalConsent.isAccepted(this)) {
+            startActivity(LegalConsentActivity.intentFor(this, intent))
+            finish()
+            return
+        }
+
         // Startup sound — plays on media stream, respects silent mode
         try {
             startupSound = android.media.MediaPlayer.create(this, R.raw.startup_sound)
@@ -73,8 +81,7 @@ class MainActivity : AppCompatActivity() {
         if (BuildConfig.DEBUG) {
             installCrashHandler()
         } else {
-            com.google.firebase.crashlytics.FirebaseCrashlytics.getInstance()
-                .setCrashlyticsCollectionEnabled(true)
+            PrivacyChoices.applyFirebase(this)   // PATCH 6: collection follows the user's choice (default off)
         }
 
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -96,7 +103,7 @@ class MainActivity : AppCompatActivity() {
         handleIncomingAlert(savedInstanceState)
 
         loginScreen = LoginScreen(this, binding.loginOverlay) { onSessionUnlocked() }
-        if (VaultAuthManager.shouldGate()) loginScreen.show(animate = true)
+        if (VaultAuthManager.shouldGate()) loginScreen.show(animate = true) else openPendingTab()
     }
 
 
@@ -145,72 +152,37 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    // PATCH 2 — deep links carry only a short tab name. Alert text is never
+    // accepted from an intent, so another app cannot feed content into the UI.
+    private var pendingTabAfterUnlock: Int? = null
+
     private fun handleIncomingAlert(savedInstanceState: Bundle?) {
-        val openTab = intent.getStringExtra("open_tab")
+        // Only act on a fresh launch. A rotation or process restore re-delivers the
+        // old intent and must not jump to a tab again.
+        val openTab = if (savedInstanceState == null) intent.getStringExtra(EXTRA_OPEN_TAB) else null
+        intent.removeExtra(EXTRA_OPEN_TAB)
 
-        if (openTab == "sms") {
-            val sender     = intent.getStringExtra("alert_sender") ?: "Unknown"
-            val body       = intent.getStringExtra("alert_body") ?: ""
-            val category   = intent.getStringExtra("alert_category") ?: "SUSPICIOUS"
-            val score      = intent.getIntExtra("alert_score", 0)
-            val keywords   = intent.getStringExtra("alert_keywords") ?: ""
-            val phFlags    = intent.getStringExtra("alert_ph_flags") ?: ""
-            val hasUrl     = intent.getBooleanExtra("alert_has_url", false)
-            val suspSender = intent.getBooleanExtra("alert_suspicious_sender", false)
-
-            val alertText = buildAlertText(
-                sender, body, category, score,
-                keywords, phFlags, hasUrl, suspSender
-            )
-
-            // Save to SharedPreferences so SmsFragment reads it on load
-            getSharedPreferences("scam_alert_prefs", MODE_PRIVATE)
-                .edit()
-                .putString("pending_alert", alertText)
-                .apply()
-
-            supportFragmentManager.beginTransaction()
-                .replace(R.id.fragment_container, SmsFragment.newInstance(null))
-                .commit()
-            binding.bottomNavigation.selectedItemId = R.id.nav_sms
-
-        } else {
-            // Always land on SMS — even on system-restore (savedInstanceState != null).
-            // Vault gate fires only on explicit tab tap, never on app open.
-            supportFragmentManager.beginTransaction()
-                .replace(R.id.fragment_container, SmsFragment.newInstance(null))
-                .commit()
-            binding.bottomNavigation.selectedItemId = R.id.nav_sms
+        when (openTab) {
+            TAB_HISTORY -> {
+                // SmsFragment opens its History tab when this marker exists (value is a constant).
+                getSharedPreferences("scam_alert_prefs", MODE_PRIVATE)
+                    .edit().putString("pending_alert", "notification").apply()
+            }
+            // Report is vault-gated: remember it and open it after the user unlocks.
+            TAB_REPORT -> pendingTabAfterUnlock = R.id.nav_report
         }
+
+        // Always land on SMS first (the vault gate must never fire before the login screen exists).
+        supportFragmentManager.beginTransaction()
+            .replace(R.id.fragment_container, SmsFragment.newInstance(null))
+            .commit()
+        binding.bottomNavigation.selectedItemId = R.id.nav_sms
     }
 
-    private fun buildAlertText(
-        sender: String,
-        body: String,
-        category: String,
-        score: Int,
-        keywords: String,
-        phFlags: String,
-        hasUrl: Boolean,
-        suspSender: Boolean
-    ): String {
-        val riskLabel = when {
-            score >= 70 -> "HIGH RISK ($score/100)"
-            score >= 40 -> "MEDIUM RISK ($score/100)"
-            else        -> "LOW RISK ($score/100)"
-        }
-        val sb = StringBuilder()
-        sb.append("ALERT FROM NOTIFICATION\n\n")
-        sb.append("[$category]\n")
-        sb.append("$riskLabel\n")
-        sb.append("From: $sender\n")
-        if (keywords.isNotEmpty()) sb.append("Keywords: $keywords\n")
-        if (phFlags.isNotEmpty())  sb.append("PH Flags: $phFlags\n")
-        if (hasUrl)                sb.append("Suspicious URL detected\n")
-        if (suspSender)            sb.append("Suspicious sender number\n")
-        sb.append("─────────────────────\n")
-        sb.append("Message:\n\"$body\"")
-        return sb.toString()
+    private fun openPendingTab() {
+        val tab = pendingTabAfterUnlock ?: return
+        pendingTabAfterUnlock = null
+        binding.bottomNavigation.selectedItemId = tab
     }
 
     private fun setupBottomNavigation() {
@@ -250,18 +222,25 @@ class MainActivity : AppCompatActivity() {
         val selected = binding.bottomNavigation.selectedItemId
         if (vaultTabCleared && isVaultTab(selected)) showFragment(fragmentFor(selected))
         vaultTabCleared = false
+        openPendingTab()   // PATCH 2 — finish a deep link that needed the unlock
+        PrivacyChoices.showIfFirstTime(this)   // PATCH 6
     }
 
     private fun lockSession() {
+        // PATCH 10 — lock first. Nothing below may leave the vault open if it throws,
+        // and onStop can run before the views exist.
         VaultAuthManager.markLocked()
-        if (isVaultTab(binding.bottomNavigation.selectedItemId)) {
-            // Drop the decrypted vault UI; it is rebuilt after the next unlock.
-            supportFragmentManager.beginTransaction()
-                .replace(R.id.fragment_container, androidx.fragment.app.Fragment())
-                .commitAllowingStateLoss()
-            vaultTabCleared = true
-        }
-        loginScreen.show(animate = false)
+        if (!::binding.isInitialized || !::loginScreen.isInitialized) return
+        try {
+            if (isVaultTab(binding.bottomNavigation.selectedItemId)) {
+                // Drop the decrypted vault UI; it is rebuilt after the next unlock.
+                supportFragmentManager.beginTransaction()
+                    .replace(R.id.fragment_container, androidx.fragment.app.Fragment())
+                    .commitAllowingStateLoss()
+                vaultTabCleared = true
+            }
+        } catch (_: Exception) { /* the vault is already locked; the UI is rebuilt on unlock */ }
+        try { loginScreen.show(animate = false) } catch (_: Exception) { }
     }
 
     override fun onStart() {
@@ -269,9 +248,19 @@ class MainActivity : AppCompatActivity() {
         if (::loginScreen.isInitialized && loginScreen.isShowing) loginScreen.focusInput()
     }
 
+    // PATCH 1 — clear a leftover password clip when the app is focused again.
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        ClipboardWiper.appInForeground = hasFocus
+        if (hasFocus) ClipboardWiper.wipeIfDue(this)
+    }
+
     override fun onStop() {
         super.onStop()
-        if (!isChangingConfigurations && !loginScreen.authInProgress) lockSession()
+        if (isChangingConfigurations) return
+        // PATCH 10 — loginScreen may not exist yet; the session must still lock.
+        val authBusy = ::loginScreen.isInitialized && loginScreen.authInProgress
+        if (!authBusy) lockSession()
     }
 
     override fun onPause() {
@@ -299,5 +288,11 @@ class MainActivity : AppCompatActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    companion object {
+        const val EXTRA_OPEN_TAB = "open_tab"
+        const val TAB_HISTORY = "history"
+        const val TAB_REPORT = "report"
     }
 }
